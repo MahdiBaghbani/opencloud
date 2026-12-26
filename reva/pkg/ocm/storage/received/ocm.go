@@ -296,6 +296,8 @@ func (d *driver) webdavClient(ctx context.Context, forUser *userpb.UserId, ref *
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		})
 	}
+	// a redirect would take the login and the file to another address
+	c.SetHeader(gowebdav.XInhibitRedirect, "1")
 
 	return c, share, rel, nil
 }
