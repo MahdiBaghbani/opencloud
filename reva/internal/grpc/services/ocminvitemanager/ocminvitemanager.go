@@ -324,6 +324,11 @@ func (s *service) AcceptInvite(ctx context.Context, req *invitepb.AcceptInviteRe
 	}, nil
 }
 
+// userNotFoundError is the unchanged message of the gateway, AcceptInvite passes it on.
+type userNotFoundError string
+
+func (e userNotFoundError) Error() string { return string(e) }
+
 func (s *service) getUserInfo(ctx context.Context, id *userpb.UserId) (*userpb.User, error) {
 	gw, err := s.gatewaySelector.Next()
 	if err != nil {
@@ -334,6 +339,9 @@ func (s *service) getUserInfo(ctx context.Context, id *userpb.UserId) (*userpb.U
 	})
 	if err != nil {
 		return nil, err
+	}
+	if res.Status.Code == rpcv1beta1.Code_CODE_NOT_FOUND {
+		return nil, userNotFoundError(res.Status.Message)
 	}
 	if res.Status.Code != rpcv1beta1.Code_CODE_OK {
 		return nil, errors.New(res.Status.Message)
@@ -418,6 +426,9 @@ func (s *service) DeleteAcceptedUser(ctx context.Context, req *invitepb.DeleteAc
 			// Look up the local ID without trusting the issuer supplied by the peer.
 			owner.Idp = ""
 			local, err := s.getUserInfo(ctx, owner)
+			if errors.As(err, new(userNotFoundError)) {
+				return &invitepb.DeleteAcceptedUserResponse{Status: status.NewOK(ctx)}, nil
+			}
 			if err != nil || local.GetId() == nil {
 				return &invitepb.DeleteAcceptedUserResponse{Status: status.NewInternal(ctx, "error looking up local user")}, nil
 			}
