@@ -4,6 +4,8 @@
 package ocminvitemanager
 
 import (
+	"cmp"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -50,6 +52,8 @@ func TestDeleteAcceptedUser(t *testing.T) {
 		remote, idp string
 		target      string // set if the other server asks for it
 		local       *userpb.UserId
+		answer      rpc.Code // to the lookup of the local user, OK if not set
+		lookupErr   error
 		want        rpc.Code
 		removed     *userpb.UserId
 	}{
@@ -67,6 +71,9 @@ func TestDeleteAcceptedUser(t *testing.T) {
 		"other server, wrong issuer":        {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@https://wrong.example", local: alice, want: ok},
 		"other server, domain as issuer":    {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@here.example", local: aliceWithDomain, want: ok, removed: long},
 		"other server, wrong issuer scheme": {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@here.example", local: alice, want: ok},
+		"other server, missing user":        {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@https://here.example", local: alice, answer: rpc.Code_CODE_NOT_FOUND, want: ok},
+		"other server, lookup fails":        {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@https://here.example", local: alice, answer: rpc.Code_CODE_UNAVAILABLE, want: rpc.Code_CODE_INTERNAL},
+		"other server, no lookup answer":    {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@https://here.example", local: alice, lookupErr: errors.New("connection lost"), want: rpc.Code_CODE_INTERNAL},
 		"other server, not a contact":       {caller: account, remote: "marie", idp: "third.example", target: "alice", want: ok},
 		"other server, contact of somebody": {caller: account, remote: "marie", idp: "peer.example", target: "carol", want: ok},
 		"claimed by a user":                 {caller: alice, remote: "marie", idp: "peer.example", target: "alice", want: denied},
@@ -81,7 +88,7 @@ func TestDeleteAcceptedUser(t *testing.T) {
 				owner = tc.local
 				gw := cs3mocks.NewGatewayAPIClient(t)
 				lookup := &userpb.GetUserRequest{UserId: &userpb.UserId{OpaqueId: "alice", Type: userpb.UserType_USER_TYPE_PRIMARY}}
-				gw.On("GetUser", mock.Anything, lookup).Return(&userpb.GetUserResponse{Status: &rpc.Status{Code: ok}, User: &userpb.User{Id: owner}}, nil)
+				gw.On("GetUser", mock.Anything, lookup).Return(&userpb.GetUserResponse{Status: &rpc.Status{Code: cmp.Or(tc.answer, ok)}, User: &userpb.User{Id: owner}}, tc.lookupErr)
 				addr := "dns:///" + t.Name()
 				t.Cleanup(func() { pool.RemoveSelector("GatewaySelector" + addr) })
 				s.gatewaySelector = pool.GetSelector("GatewaySelector", addr, func(grpc.ClientConnInterface) gateway.GatewayAPIClient { return gw })
