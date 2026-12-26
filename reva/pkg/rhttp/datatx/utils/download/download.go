@@ -221,7 +221,9 @@ func GetOrHeadFile(w http.ResponseWriter, r *http.Request, fs storage.FS, spaceI
 			sendSize = ra.Length
 			w.Header().Set("Content-Range", ra.ContentRange(int64(md.Size)))
 		case len(ranges) > 1:
-			sendSize = RangesMIMESize(ranges, md.MimeType, int64(md.Size))
+			// the size includes the part headers, so both need the same content type
+			partType := md.MimeType + "; charset=UTF-8"
+			sendSize = RangesMIMESize(ranges, partType, int64(md.Size))
 
 			pr, pw := io.Pipe()
 			mw := multipart.NewWriter(pw)
@@ -230,7 +232,7 @@ func GetOrHeadFile(w http.ResponseWriter, r *http.Request, fs storage.FS, spaceI
 			defer pr.Close() // cause writing goroutine to fail and exit if CopyN doesn't finish.
 			go func() {
 				for _, ra := range ranges {
-					part, err := mw.CreatePart(ra.MimeHeader(md.MimeType+"; charset=UTF-8", int64(md.Size)))
+					part, err := mw.CreatePart(ra.MimeHeader(partType, int64(md.Size)))
 					if err != nil {
 						_ = pw.CloseWithError(err) // CloseWithError always returns nil
 						return
