@@ -33,15 +33,8 @@ import (
 )
 
 func setupTestManager(t *testing.T) *manager {
-	// Create a temporary file for the test
-	tmpDir, err := os.MkdirTemp("", "invite-manager-test")
-	if err != nil {
-		t.Fatalf("error creating temp file: %v", err)
-	}
-
-	// Initialize a new manager with the temp file
 	config := map[string]interface{}{
-		"file": filepath.Join(tmpDir, "ocm-invites.json"),
+		"file": filepath.Join(t.TempDir(), "ocm-invites.json"),
 	}
 	mgr, err := New(config)
 	if err != nil {
@@ -134,6 +127,116 @@ func TestAddRemoteUser(t *testing.T) {
 	storedUser, err := mgr.GetRemoteUser(ctx, initiator, remoteUser.Id)
 	assert.NoError(t, err)
 	assert.Equal(t, remoteUser, storedUser)
+}
+
+func TestRemoteUserProviderPort(t *testing.T) {
+	mgr := setupTestManager(t)
+	ctx := t.Context()
+	owner := &userpb.UserId{OpaqueId: "alice"}
+	contact := func(idp string) *userpb.User {
+		return &userpb.User{Id: &userpb.UserId{OpaqueId: "marie", Idp: idp}}
+	}
+	first := contact("peer.example:8443")
+	other := contact("other.example:8443")
+	secondPort := contact("peer.example:9443")
+	for _, user := range []*userpb.User{first, other, secondPort} {
+		assert.NoError(t, mgr.AddRemoteUser(ctx, owner, user))
+		got, err := mgr.GetRemoteUser(ctx, owner, user.Id)
+		assert.NoError(t, err)
+		assert.Equal(t, user, got)
+	}
+
+	duplicate := contact("https://Peer.example:9443")
+	assert.ErrorIs(t, mgr.AddRemoteUser(ctx, owner, duplicate), invite.ErrUserAlreadyAccepted)
+	got, err := mgr.GetRemoteUser(ctx, owner, duplicate.Id)
+	assert.NoError(t, err)
+	assert.Equal(t, secondPort, got)
+	_, err = mgr.GetRemoteUser(ctx, owner, &userpb.UserId{OpaqueId: "Marie", Idp: duplicate.Id.Idp})
+	assert.Error(t, err)
+
+	assert.NoError(t, mgr.DeleteRemoteUser(ctx, owner, duplicate.Id))
+	remaining, err := mgr.FindRemoteUsers(ctx, owner, "")
+	assert.NoError(t, err)
+	assert.ElementsMatch(t, []*userpb.User{first, other}, remaining)
+}
+
+func TestDeleteRemoteUser_Ambiguous(t *testing.T) {
+	const long, short, legacy = "https://peer.example:8443", "peer.example:8443", "http://peer.example/path"
+	owner := &userpb.UserId{OpaqueId: "alice"}
+	for _, stored := range [][]string{{long, short}, {short, long}, {legacy, legacy}} {
+		for _, requested := range stored {
+			t.Run(stored[0]+" first, delete "+requested, func(t *testing.T) {
+				mgr := setupTestManager(t)
+				file := mgr.config.File
+				var contacts []*userpb.User
+				for _, idp := range stored {
+					contacts = append(contacts, &userpb.User{Id: &userpb.UserId{OpaqueId: "marie", Idp: idp}})
+				}
+				// AddRemoteUser refuses the second one, but older files can have both
+				assert.NoError(t, (&inviteModel{File: file, AcceptedUsers: map[string][]*userpb.User{"alice": contacts}}).save())
+				before, err := os.ReadFile(file)
+				assert.NoError(t, err)
+				mgr.model, err = loadOrCreate(file)
+				assert.NoError(t, err)
+
+				id := &userpb.UserId{OpaqueId: "marie", Idp: requested}
+				assert.Error(t, mgr.DeleteRemoteUser(t.Context(), owner, id))
+
+				var left []string
+				users, err := mgr.FindRemoteUsers(t.Context(), owner, "")
+				assert.NoError(t, err)
+				for _, u := range users {
+					left = append(left, u.GetId().GetIdp())
+				}
+				assert.Equal(t, stored, left)
+				after, err := os.ReadFile(file)
+				assert.NoError(t, err)
+				assert.Equal(t, string(before), string(after))
+
+				// both are the same user, so the contact can still be read
+				_, err = mgr.GetRemoteUser(t.Context(), owner, id)
+				assert.NoError(t, err)
+			})
+		}
+	}
+}
+
+func TestIDPsEqual(t *testing.T) {
+	assert.True(t, idpsEqual("peer.example", "https://Peer.example"))
+	assert.True(t, idpsEqual("192.0.2.1:8443", "https://192.0.2.1:8443"))
+	assert.True(t, idpsEqual("[2001:db8::1]:8443", "https://[2001:DB8::1]:8443"))
+	assert.False(t, idpsEqual("https://peer.example:8443", "https://peer.example:9443"))
+	assert.False(t, idpsEqual("https://peer.example:443", "peer.example"))
+	assert.False(t, idpsEqual("https://user@peer.example", "peer.example"))
+	assert.True(t, idpsEqual("", ""))
+	assert.False(t, idpsEqual("", "peer.example"))
+	// what is no valid provider only equals itself
+	assert.True(t, idpsEqual("http://peer.example/path", "http://peer.example/path"))
+	assert.False(t, idpsEqual("http://peer.example/path", "http://Peer.example/path"))
+	assert.False(t, idpsEqual("http://peer.example/path", "https://peer.example/path"))
+	assert.False(t, idpsEqual("http://peer.example/path", "peer.example"))
+	assert.False(t, idpsEqual("https://[", "["))
+}
+
+func TestDeleteRemoteUser_LegacyProvider(t *testing.T) {
+	mgr := setupTestManager(t)
+	owner := &userpb.UserId{OpaqueId: "alice"}
+	contact := func(idp string) *userpb.User {
+		return &userpb.User{Id: &userpb.UserId{OpaqueId: "marie", Idp: idp}}
+	}
+	legacy, other := contact("http://peer.example/path"), contact("peer.example")
+	assert.NoError(t, mgr.AddRemoteUser(t.Context(), owner, other))
+	assert.NoError(t, mgr.AddRemoteUser(t.Context(), owner, legacy))
+
+	assert.NoError(t, mgr.DeleteRemoteUser(t.Context(), owner, contact("http://peer.example/path").Id))
+
+	model, err := loadOrCreate(mgr.config.File)
+	assert.NoError(t, err)
+	for _, users := range [][]*userpb.User{mgr.model.AcceptedUsers["alice"], model.AcceptedUsers["alice"]} {
+		if assert.Len(t, users, 1) {
+			assert.Equal(t, "peer.example", users[0].GetId().GetIdp())
+		}
+	}
 }
 
 func TestGetRemoteUser_NotFound(t *testing.T) {
