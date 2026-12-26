@@ -51,15 +51,17 @@ func TestRemovalIsSent(t *testing.T) {
 	const notification = `{"notificationType":"CONTACT_REMOVED","senderDomain":"cloud.example","shareType":"user",` +
 		`"notification":{"user":{"userId":"alice@https://cloud.example@cloud.example","targetUserId":"marie@HOST"}}}`
 	for name, tc := range map[string]struct {
-		idp, contact, target string
-		noKey, silent        bool
-		want                 string
+		idp, target                  string
+		long, missing, noKey, silent bool
+		want                         string
 	}{
 		"announces notifications":   {want: notification},
+		"long contact ID":           {long: true, want: strings.Replace(notification, "marie@HOST", "marie@https://HOST@HOST", 1)},
 		"users of a login server":   {idp: "https://login.example", want: strings.Replace(notification, "https://cloud", "https://login", 1)},
+		"domain as issuer":          {idp: "cloud.example", want: strings.Replace(notification, "https://cloud", "cloud", 1)},
 		"announces nothing":         {silent: true},
 		"signing is off":            {noKey: true},
-		"not a contact":             {contact: "pierre"},
+		"only the sibling exists":   {missing: true},
 		"the other server asked us": {target: "alice"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -101,14 +103,17 @@ func TestRemovalIsSent(t *testing.T) {
 			if tc.idp != "" {
 				alice.Id.Idp = tc.idp
 			}
-			marie := &userpb.UserId{OpaqueId: "marie", Idp: host}
 			contact := &userpb.UserId{OpaqueId: "marie", Idp: host}
-			if tc.contact != "" {
-				contact.OpaqueId = tc.contact
+			sibling := &userpb.UserId{OpaqueId: "marie@https://" + host, Idp: host}
+			if tc.long {
+				contact, sibling = sibling, contact
 			}
-			require.NoError(t, s.repo.AddRemoteUser(t.Context(), alice.Id, &userpb.User{Id: contact}))
+			if !tc.missing {
+				require.NoError(t, s.repo.AddRemoteUser(t.Context(), alice.Id, &userpb.User{Id: contact}))
+			}
+			require.NoError(t, s.repo.AddRemoteUser(t.Context(), alice.Id, &userpb.User{Id: sibling}))
 
-			ctx, req := ctxpkg.ContextSetUser(t.Context(), alice), &invitepb.DeleteAcceptedUserRequest{RemoteUserId: marie}
+			ctx, req := ctxpkg.ContextSetUser(t.Context(), alice), &invitepb.DeleteAcceptedUserRequest{RemoteUserId: contact}
 			if tc.target != "" {
 				ctx = ctxpkg.ContextSetUser(t.Context(), &userpb.User{Id: &userpb.UserId{Type: userpb.UserType_USER_TYPE_SERVICE}})
 				req.Opaque = utils.AppendPlainToOpaque(nil, "target", tc.target)
@@ -116,21 +121,24 @@ func TestRemovalIsSent(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
 			res, err := s.DeleteAcceptedUser(ctx, req)
 			cancel() // as when the browser is closed
+			close(release)
 			require.NoError(t, err)
 			require.Equal(t, rpc.Code_CODE_OK, res.GetStatus().GetCode())
-			_, err = s.repo.GetRemoteUser(t.Context(), alice.Id, marie)
-			require.Error(t, err, "the contact is still there")
-			close(release)
 
+			wait := 200 * time.Millisecond
 			if tc.want != "" {
-				require.Equal(t, strings.Replace(tc.want, "HOST", host, 1), <-arrived)
-				return
+				wait = 5 * time.Second
 			}
+			var got string
 			select {
-			case got := <-arrived:
-				t.Fatal("sent", got)
-			case <-time.After(200 * time.Millisecond):
+			case got = <-arrived:
+			case <-time.After(wait):
 			}
+			require.Equal(t, strings.ReplaceAll(tc.want, "HOST", host), got)
+			left, err := s.repo.FindRemoteUsers(t.Context(), alice.Id, "")
+			require.NoError(t, err)
+			require.Len(t, left, 1)
+			require.Equal(t, sibling, left[0].GetId())
 		})
 	}
 }

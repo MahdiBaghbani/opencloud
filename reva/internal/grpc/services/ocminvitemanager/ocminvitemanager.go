@@ -413,14 +413,24 @@ func (s *service) DeleteAcceptedUser(ctx context.Context, req *invitepb.DeleteAc
 				Status: status.NewPermissionDenied(ctx, nil, "only for the service account"),
 			}, nil
 		}
-		// other servers know our users as <id>@<idp>, the contacts are stored by the id alone
-		id, _, _ := strings.Cut(target, "@https://")
-		owner = &userpb.UserId{OpaqueId: id, Type: userpb.UserType_USER_TYPE_PRIMARY}
+		owner = ocmuser.DecodeRemoteUserFederatedID(&userpb.UserId{OpaqueId: target})
+		if owner.OpaqueId != target {
+			// Look up the local ID without trusting the issuer supplied by the peer.
+			owner.Idp = ""
+			local, err := s.getUserInfo(ctx, owner)
+			if err != nil || local.GetId() == nil {
+				return &invitepb.DeleteAcceptedUserResponse{Status: status.NewInternal(ctx, "error looking up local user")}, nil
+			}
+			owner = local.GetId()
+			if ocmuser.FormatOCMUser(owner) != target {
+				return &invitepb.DeleteAcceptedUserResponse{Status: status.NewOK(ctx)}, nil
+			}
+		}
 	}
 	removed, err := s.removeContact(ctx, owner, req.GetRemoteUserId())
 	if err != nil {
 		return &invitepb.DeleteAcceptedUserResponse{
-			Status: status.NewInternal(ctx, "error deleting remote users: "+err.Error()),
+			Status: status.NewStatusFromErrType(ctx, "error deleting remote user", err),
 		}, nil
 	}
 	if removed != nil && target == "" && s.conf.SigningKey != "" {
@@ -438,24 +448,34 @@ func (s *service) DeleteAcceptedUser(ctx context.Context, req *invitepb.DeleteAc
 	}, nil
 }
 
-// removeContact removes the contact in all its spellings. It returns the id of the contact, or nil if there was none.
+// removeContact returns the stored ID of the removed contact, or nil if there was none.
 func (s *service) removeContact(ctx context.Context, owner, remote *userpb.UserId) (*userpb.UserId, error) {
 	contacts, err := s.repo.FindRemoteUsers(ctx, owner, "")
 	if err != nil {
 		return nil, err
 	}
-	var removed *userpb.UserId
+	var match *userpb.UserId
 	for _, c := range contacts {
-		// without a provider it is the first contact with this id
-		if !sameContact(c.GetId(), remote) && (remote.GetIdp() != "" || c.GetId().GetOpaqueId() != remote.GetOpaqueId()) {
+		if !sameContact(c.GetId(), remote) {
 			continue
 		}
-		if err := s.repo.DeleteRemoteUser(ctx, owner, c.GetId()); err != nil {
-			return nil, err
+		if match != nil {
+			return nil, errtypes.BadRequest("ambiguous contact, specify the provider")
 		}
-		removed, remote = c.GetId(), c.GetId()
+		match = c.GetId()
 	}
-	return removed, nil
+	if match == nil {
+		return nil, nil
+	}
+	if err := s.repo.DeleteRemoteUser(ctx, owner, match); err != nil {
+		return nil, err
+	}
+	return match, nil
+}
+
+func sameContact(stored, requested *userpb.UserId) bool {
+	return stored.GetOpaqueId() == requested.GetOpaqueId() &&
+		(requested.GetIdp() == "" || strings.EqualFold(stored.GetIdp(), requested.GetIdp()))
 }
 
 // notifyRemoval tells the server of remote that owner removed the contact.
@@ -469,7 +489,7 @@ func (s *service) notifyRemoval(ctx context.Context, owner, remote *userpb.UserI
 			SenderDomain:     s.conf.ProviderDomain,
 			ShareType:        "user",
 			Notification: &client.Notification{User: &client.NotificationUser{
-				UserID:       ocmuser.FormatOCMUser(ocmuser.LocalUserFederatedID(owner, s.conf.ProviderDomain)), // as in the shares
+				UserID:       ocmuser.FormatOCMUser(owner) + "@" + s.conf.ProviderDomain,
 				TargetUserID: ocmuser.FormatOCMUser(remote),
 			}},
 		})
@@ -477,13 +497,4 @@ func (s *service) notifyRemoval(ctx context.Context, owner, remote *userpb.UserI
 	if err != nil {
 		appctx.GetLogger(ctx).Info().Err(err).Str("server", remote.GetIdp()).Msg("error notifying the server of a removed contact")
 	}
-}
-
-// sameContact tells whether both ids are the same user at the same server. A user of another OpenCloud
-// can be stored as <id>@https://<server> or as <id>.
-func sameContact(a, b *userpb.UserId) bool {
-	short := func(id *userpb.UserId) string {
-		return strings.TrimSuffix(id.GetOpaqueId(), "@https://"+strings.ToLower(id.GetIdp()))
-	}
-	return strings.EqualFold(a.GetIdp(), b.GetIdp()) && short(a) == short(b)
 }
