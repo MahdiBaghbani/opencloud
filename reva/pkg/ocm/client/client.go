@@ -79,6 +79,9 @@ func New(c *Config) (*OCMClient, error) {
 		rhttp.Timeout(c.Timeout),
 		rhttp.Insecure(c.Insecure),
 	)
+	// a redirect would take the secret of a share to another address, and a signature is only good
+	// for the URL it was made for
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if c.SigningKey == "" {
 		return &OCMClient{client: client}, nil
 	}
@@ -86,8 +89,6 @@ func New(c *Config) (*OCMClient, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "signing_key")
 	}
-	// a signature is only good for the URL it was made for
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &OCMClient{client: client, discovery: ocmd.NewClient(5*time.Second, c.Insecure), signingKey: key}, nil
 }
 
