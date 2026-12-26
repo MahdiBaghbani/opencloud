@@ -108,19 +108,46 @@ func normalizeDomain(d string) (string, error) {
 	return u.Host, nil
 }
 
+// withoutPort returns the name of a server without its port.
+func withoutPort(name string) string {
+	if host, _, err := net.SplitHostPort(name); err == nil {
+		return host
+	}
+	return name
+}
+
+// covers tells if an entry of the provider list stands for the server at domain. An entry is the
+// name of a server or a regular expression for the whole name. Without a port it is for every port.
+func covers(entry, domain string) bool {
+	if strings.EqualFold(entry, domain) || strings.EqualFold(entry, withoutPort(domain)) {
+		return true
+	}
+	if !strings.ContainsAny(entry, `\*+?()[]{}|^$`) {
+		return false // a plain name, its dots are dots
+	}
+	ok, err := regexp.MatchString("^(?:"+entry+")(?::[0-9]+)?$", domain)
+	return ok && err == nil
+}
+
 func (a *authorizer) GetInfoByDomain(_ context.Context, domain string) (*ocmprovider.ProviderInfo, error) {
 	normalizedDomain, err := normalizeDomain(domain)
 	if err != nil {
 		return nil, err
 	}
+	// the exact name first, wherever it is in the list
 	for _, p := range a.providers {
-		// we can exit early if this an exact match
-		if strings.Contains(p.Domain, normalizedDomain) {
+		if strings.EqualFold(p.Domain, normalizedDomain) {
 			return p, nil
 		}
-
-		// check if the domain matches a regex
-		if ok, err := regexp.MatchString(p.Domain, normalizedDomain); ok && err == nil {
+	}
+	// a lookup may leave out the port of an entry
+	for _, p := range a.providers {
+		if strings.EqualFold(withoutPort(p.Domain), normalizedDomain) {
+			return p, nil
+		}
+	}
+	for _, p := range a.providers {
+		if covers(p.Domain, normalizedDomain) {
 			// overwrite wildcards with the actual domain
 			var services []*ocmprovider.Service
 			for _, s := range p.Services {
@@ -161,9 +188,9 @@ func (a *authorizer) IsProviderAllowed(ctx context.Context, pi *ocmprovider.Prov
 		return err
 	}
 	var providerAuthorized bool
-	if normalizedDomain != "" {
+	if pi.Domain != "" {
 		for _, p := range a.providers {
-			if ok, err := regexp.MatchString(p.Domain, normalizedDomain); ok && err == nil {
+			if covers(p.Domain, normalizedDomain) {
 				providerAuthorized = true
 				break
 			}
