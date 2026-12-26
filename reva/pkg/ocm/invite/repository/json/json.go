@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +34,7 @@ import (
 	"github.com/opencloud-eu/opencloud/reva/pkg/errtypes"
 	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/invite"
 	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/invite/repository/registry"
+	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/peer"
 	"github.com/opencloud-eu/opencloud/reva/pkg/utils"
 	"github.com/opencloud-eu/opencloud/reva/pkg/utils/cfg"
 	"github.com/opencloud-eu/opencloud/reva/pkg/utils/list"
@@ -195,28 +195,21 @@ func (m *manager) AddRemoteUser(ctx context.Context, initiator *userpb.UserId, r
 }
 
 func idpsEqual(idp1, idp2 string) bool {
-	normalizeIDP := func(s string) (string, error) {
-		u, err := url.Parse(s)
-		if err != nil {
-			return "", errors.New("could not parse url")
-		}
-
-		if u.Scheme == "" {
-			return strings.ToLower(u.Path), nil // the string is just a hostname
-		}
-		return strings.ToLower(u.Hostname()), nil
+	// older files can have providers that peer.Host refuses
+	if idp1 == idp2 {
+		return true
 	}
 
-	domain1, err := normalizeIDP(idp1)
+	host1, err := peer.Host(strings.TrimPrefix(idp1, "https://"))
 	if err != nil {
 		return false
 	}
-	domain2, err := normalizeIDP(idp2)
-	if err != nil {
-		return false
-	}
+	host2, err := peer.Host(strings.TrimPrefix(idp2, "https://"))
+	return err == nil && host1 == host2
+}
 
-	return domain1 == domain2
+func matchesRemoteUser(stored, requested *userpb.UserId) bool {
+	return stored.GetOpaqueId() == requested.OpaqueId && (requested.Idp == "" || idpsEqual(stored.GetIdp(), requested.Idp))
 }
 
 func (m *manager) GetRemoteUser(ctx context.Context, initiator *userpb.UserId, remoteUserID *userpb.UserId) (*userpb.User, error) {
@@ -231,7 +224,7 @@ func (m *manager) GetRemoteUser(ctx context.Context, initiator *userpb.UserId, r
 			acceptedUser.Id.GetOpaqueId(),
 			acceptedUser.Id.GetIdp(),
 		)
-		if (acceptedUser.Id.GetOpaqueId() == remoteUserID.OpaqueId) && (remoteUserID.Idp == "" || idpsEqual(acceptedUser.Id.GetIdp(), remoteUserID.Idp)) {
+		if matchesRemoteUser(acceptedUser.Id, remoteUserID) {
 			return acceptedUser, nil
 		}
 	}
@@ -266,12 +259,20 @@ func (m *manager) DeleteRemoteUser(ctx context.Context, initiator *userpb.UserId
 		return nil
 	}
 
+	match := -1
 	for i, user := range acceptedUsers {
-		if (user.Id.GetOpaqueId() == remoteUser.OpaqueId) && (remoteUser.Idp == "" || user.Id.GetIdp() == remoteUser.Idp) {
-			acceptedUsers = list.Remove(acceptedUsers, i)
-			m.model.AcceptedUsers[initiator.GetOpaqueId()] = acceptedUsers
-			return errors.Wrap(m.model.save(), "json: error saving model")
+		if !matchesRemoteUser(user.Id, remoteUser) {
+			continue
 		}
+		if match >= 0 {
+			// older files can have the same contact more than once
+			return errors.New("json: more than one contact matches the remote user")
+		}
+		match = i
 	}
-	return nil
+	if match < 0 {
+		return nil
+	}
+	m.model.AcceptedUsers[initiator.GetOpaqueId()] = list.Remove(acceptedUsers, match)
+	return errors.Wrap(m.model.save(), "json: error saving model")
 }
