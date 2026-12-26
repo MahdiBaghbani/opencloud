@@ -186,8 +186,13 @@ func inviteFrom(host string) string {
 	return `{"token": "t", "userID": "marie", "recipientProvider": "` + host + `"}`
 }
 
-// send posts body the way it arrives behind the proxy and rhttp, which takes the prefix off the path.
 func send(t *testing.T, h http.Handler, route, body string, key *httpsig.Key) int {
+	t.Helper()
+	return post(t, h, route, body, key).Code
+}
+
+// post sends body the way it arrives behind the proxy and rhttp, which takes the prefix off the path.
+func post(t *testing.T, h http.Handler, route, body string, key *httpsig.Key) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, receiver+"/ocm/"+route, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
@@ -197,7 +202,7 @@ func send(t *testing.T, h http.Handler, route, body string, key *httpsig.Key) in
 	r.RequestURI, r.Host, r.URL.Path = "/ocm/"+route, "10.0.0.1:9280", "/"+route
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	return w.Code
+	return w
 }
 
 func TestIncomingSignatures(t *testing.T) {
@@ -231,8 +236,17 @@ func TestIncomingSignatures(t *testing.T) {
 				if route == "invite-accepted" {
 					want = map[int]int{201: 200, 401: 403}[want]
 				}
-				require.Equal(t, want, send(t, h, route, body, tc.key))
+				rec := post(t, h, route, body, tc.key)
+				require.Equal(t, want, rec.Code)
 				require.Equal(t, want < 300, g.applied == 1)
+				// Result has the headers as sent, rec.Header() also those set too late
+				require.Equal(t, "application/json", rec.Result().Header.Get("Content-Type"))
+				switch want {
+				case 201:
+					require.JSONEq(t, `{}`, rec.Body.String())
+				case 200:
+					require.JSONEq(t, `{"userID": "einstein", "email": "", "name": ""}`, rec.Body.String())
+				}
 			})
 		}
 	}

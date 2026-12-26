@@ -227,6 +227,7 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		response["recipientDisplayName"] = userRes.User.DisplayName
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	// before the body, which would send a 200
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(response)
