@@ -174,10 +174,6 @@ func (h *sharesHandler) CreateShare(w http.ResponseWriter, r *http.Request) {
 		req.ResourceType = "folder"
 	}
 
-	if req.ResourceType == "file" && h.isFolder(ctx, meshProvider, req.Protocols) {
-		req.ResourceType = "folder"
-	}
-
 	o := &types.Opaque{}
 	utils.AppendPlainToOpaque(o, "resourceType", req.ResourceType)
 
