@@ -1185,12 +1185,15 @@ func mdToPropResponse(ctx context.Context, pf *XML, md *provider.ResourceInfo, p
 	var wdp string
 	isPublic := ls != nil
 	isShared := shareTypes != "" && !net.IsCurrentUserOwnerOrManager(ctx, md.Owner, md)
+	// A federated share comes like a public link, but it is a share: with the "S" a read-only one
+	// has permissions to send. Nextcloud takes empty ones as all.
+	federated := strings.HasSuffix(baseURI, "/dav/ocm")
 	if md.PermissionSet != nil {
 		wdp = role.WebDAVPermissions(
 			md.Type == provider.ResourceType_RESOURCE_TYPE_CONTAINER,
-			isShared,
+			isShared || federated,
 			false,
-			isPublic,
+			isPublic && !federated,
 		)
 	}
 
