@@ -8,9 +8,8 @@ import (
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 )
 
-// LocalUserFederatedID creates a federated id for local users by
-// 1. stripping the protocol from the domain and
-// 2. if the domain is different from the idp, add the idp to the opaque id
+// LocalUserFederatedID returns the federated id of a local user at the domain, without its protocol.
+// The opaque id keeps the idp, even if it equals the domain, to match the user id in the invitation.
 func LocalUserFederatedID(id *userpb.UserId, domain string) *userpb.UserId {
 	if u, err := url.Parse(domain); err == nil && u.Host != "" {
 		domain = u.Host
@@ -21,7 +20,7 @@ func LocalUserFederatedID(id *userpb.UserId, domain string) *userpb.UserId {
 		OpaqueId: id.GetOpaqueId(),
 	}
 
-	if domain != "" && id.GetIdp() != domain {
+	if domain != "" {
 		if id.GetIdp() != "" {
 			u.OpaqueId = id.GetOpaqueId() + "@" + id.GetIdp()
 		}
