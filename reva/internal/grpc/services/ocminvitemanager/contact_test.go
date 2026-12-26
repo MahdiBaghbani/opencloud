@@ -7,16 +7,21 @@ import (
 	"path/filepath"
 	"testing"
 
+	gateway "github.com/cs3org/go-cs3apis/cs3/gateway/v1beta1"
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	invitepb "github.com/cs3org/go-cs3apis/cs3/ocm/invite/v1beta1"
 	rpc "github.com/cs3org/go-cs3apis/cs3/rpc/v1beta1"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	microevents "go-micro.dev/v4/events"
+	"google.golang.org/grpc"
 
 	ctxpkg "github.com/opencloud-eu/opencloud/reva/pkg/ctx"
 	"github.com/opencloud-eu/opencloud/reva/pkg/events"
 	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/invite/repository/json"
+	"github.com/opencloud-eu/opencloud/reva/pkg/rgrpc/todo/pool"
 	"github.com/opencloud-eu/opencloud/reva/pkg/utils"
+	cs3mocks "github.com/opencloud-eu/opencloud/reva/tests/cs3mocks/mocks"
 )
 
 type recordingStream struct {
@@ -31,24 +36,37 @@ func (s *recordingStream) Publish(_ string, ev any, _ ...microevents.PublishOpti
 
 func TestDeleteAcceptedUser(t *testing.T) {
 	const ok, denied = rpc.Code_CODE_OK, rpc.Code_CODE_PERMISSION_DENIED
-	alice := &userpb.UserId{OpaqueId: "alice", Idp: "https://here.example"}
+	alice := &userpb.UserId{OpaqueId: "alice", Idp: "https://here.example", Type: userpb.UserType_USER_TYPE_PRIMARY}
+	aliceWithDomain := &userpb.UserId{OpaqueId: "alice", Idp: "here.example", Type: userpb.UserType_USER_TYPE_PRIMARY}
 	account := &userpb.UserId{OpaqueId: "service", Type: userpb.UserType_USER_TYPE_SERVICE}
-	contacts := []string{"marie@https://peer.example", "marie", "bob@peer.example", "bob"} // all at peer.example, and one more marie
+	bare := &userpb.UserId{OpaqueId: "marie", Idp: "Peer.example"}
+	long := &userpb.UserId{OpaqueId: "marie@https://peer.example", Idp: "Peer.example"}
+	other := &userpb.UserId{OpaqueId: "marie", Idp: "other.example"}
+	bob := &userpb.UserId{OpaqueId: "bob", Idp: "Peer.example:9443"}
+	contacts := []*userpb.UserId{long, bare, other, bob, {OpaqueId: "bob@peer.example:9443", Idp: bob.Idp}}
 
 	for name, tc := range map[string]struct {
 		caller      *userpb.UserId
 		remote, idp string
 		target      string // set if the other server asks for it
+		local       *userpb.UserId
 		want        rpc.Code
-		left        []string
+		removed     *userpb.UserId
 	}{
-		"own contact":                       {caller: alice, remote: "bob", idp: "peer.example", want: ok, left: []string{"marie@https://peer.example", "marie", "bob@peer.example", "marie@other"}},
-		"own contact, both spellings":       {caller: alice, remote: "marie", idp: "peer.example", want: ok, left: []string{"bob@peer.example", "bob", "marie@other"}},
-		"own contact, no server":            {caller: alice, remote: "bob", want: ok, left: []string{"marie@https://peer.example", "marie", "bob@peer.example", "marie@other"}},
-		"own contact, at two servers":       {caller: alice, remote: "marie", want: ok, left: []string{"marie@https://peer.example", "bob@peer.example", "bob", "marie@other"}},
+		"own contact":                       {caller: alice, remote: "marie", idp: "peer.example", want: ok, removed: bare},
+		"own contact, long ID":              {caller: alice, remote: long.OpaqueId, idp: "peer.example", want: ok, removed: long},
+		"own contact, different case":       {caller: alice, remote: "Marie", idp: "peer.example", want: ok},
+		"own contact, explicit port":        {caller: alice, remote: "bob", idp: "peer.example:9443", want: ok, removed: bob},
+		"own contact, wrong port":           {caller: alice, remote: "bob", idp: "peer.example:9444", want: ok},
+		"own contact, no server":            {caller: alice, remote: "bob", want: ok, removed: bob},
+		"own contact, at two servers":       {caller: alice, remote: "marie", want: rpc.Code_CODE_INVALID_ARGUMENT},
 		"own contact, unknown":              {caller: alice, remote: "pierre", idp: "peer.example", want: ok},
-		"other server":                      {caller: account, remote: "marie", idp: "peer.example", target: "alice", want: ok, left: []string{"bob@peer.example", "bob", "marie@other"}},
-		"other server, long IDs":            {caller: account, remote: "marie@https://peer.example", idp: "peer.example", target: "alice@https://here.example", want: ok, left: []string{"bob@peer.example", "bob", "marie@other"}},
+		"other server":                      {caller: account, remote: "marie", idp: "peer.example", target: "alice", want: ok, removed: bare},
+		"second server":                     {caller: account, remote: "marie", idp: "other.example", target: "alice", want: ok, removed: other},
+		"other server, long IDs":            {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@https://here.example", local: alice, want: ok, removed: long},
+		"other server, wrong issuer":        {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@https://wrong.example", local: alice, want: ok},
+		"other server, domain as issuer":    {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@here.example", local: aliceWithDomain, want: ok, removed: long},
+		"other server, wrong issuer scheme": {caller: account, remote: long.OpaqueId, idp: "peer.example", target: "alice@here.example", local: alice, want: ok},
 		"other server, not a contact":       {caller: account, remote: "marie", idp: "third.example", target: "alice", want: ok},
 		"other server, contact of somebody": {caller: account, remote: "marie", idp: "peer.example", target: "carol", want: ok},
 		"claimed by a user":                 {caller: alice, remote: "marie", idp: "peer.example", target: "alice", want: denied},
@@ -56,42 +74,48 @@ func TestDeleteAcceptedUser(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			repo, err := json.New(map[string]any{"file": filepath.Join(t.TempDir(), "invites.json")})
 			require.NoError(t, err)
-			for _, id := range contacts {
-				require.NoError(t, repo.AddRemoteUser(t.Context(), alice, &userpb.User{Id: &userpb.UserId{OpaqueId: id, Idp: "Peer.example"}}))
+			bus := &recordingStream{}
+			s := &service{conf: &config{}, repo: repo, eventStream: bus}
+			owner := alice
+			if tc.local != nil {
+				owner = tc.local
+				gw := cs3mocks.NewGatewayAPIClient(t)
+				lookup := &userpb.GetUserRequest{UserId: &userpb.UserId{OpaqueId: "alice", Type: userpb.UserType_USER_TYPE_PRIMARY}}
+				gw.On("GetUser", mock.Anything, lookup).Return(&userpb.GetUserResponse{Status: &rpc.Status{Code: ok}, User: &userpb.User{Id: owner}}, nil)
+				addr := "dns:///" + t.Name()
+				t.Cleanup(func() { pool.RemoveSelector("GatewaySelector" + addr) })
+				s.gatewaySelector = pool.GetSelector("GatewaySelector", addr, func(grpc.ClientConnInterface) gateway.GatewayAPIClient { return gw })
 			}
-			require.NoError(t, repo.AddRemoteUser(t.Context(), alice, &userpb.User{Id: &userpb.UserId{OpaqueId: "marie", Idp: "other.example"}}))
+			var left []*userpb.User
+			for _, id := range contacts {
+				contact := &userpb.User{Id: id}
+				require.NoError(t, repo.AddRemoteUser(t.Context(), owner, contact))
+				if id != tc.removed {
+					left = append(left, contact)
+				}
+			}
 			req := &invitepb.DeleteAcceptedUserRequest{RemoteUserId: &userpb.UserId{OpaqueId: tc.remote, Idp: tc.idp}}
 			if tc.target != "" {
 				req.Opaque = utils.AppendPlainToOpaque(nil, "target", tc.target)
 			}
 
-			bus := &recordingStream{}
-			res, err := (&service{conf: &config{}, repo: repo, eventStream: bus}).DeleteAcceptedUser(ctxpkg.ContextSetUser(t.Context(), &userpb.User{Id: tc.caller}), req)
+			res, err := s.DeleteAcceptedUser(ctxpkg.ContextSetUser(t.Context(), &userpb.User{Id: tc.caller}), req)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, res.GetStatus().GetCode())
 
-			users, err := repo.FindRemoteUsers(t.Context(), alice, "")
+			users, err := repo.FindRemoteUsers(t.Context(), owner, "")
 			require.NoError(t, err)
-			var left []string
-			for _, u := range users {
-				if u.GetId().GetIdp() == "other.example" {
-					u.Id.OpaqueId += "@other"
-				}
-				left = append(left, u.GetId().GetOpaqueId())
-			}
-			if tc.target != "" && tc.left != nil {
+			require.ElementsMatch(t, left, users)
+			if tc.target != "" && tc.removed != nil {
 				require.Len(t, bus.published, 1)
 				ev := bus.published[0].(events.OCMContactRemoved)
 				require.Equal(t, "alice", ev.Recipient.GetOpaqueId())
-				require.Equal(t, "Peer.example", ev.Executant.GetIdp())
+				require.Equal(t, tc.local.GetIdp(), ev.Recipient.GetIdp())
+				require.Equal(t, tc.removed, ev.Executant)
 				require.NotZero(t, ev.Timestamp.GetSeconds())
 			} else {
 				require.Empty(t, bus.published)
 			}
-			if tc.left == nil {
-				tc.left = append([]string{"marie@other"}, contacts...)
-			}
-			require.ElementsMatch(t, tc.left, left)
 		})
 	}
 }
