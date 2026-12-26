@@ -658,7 +658,7 @@ func cs3ReceivedOCMSharesToDriveItems(ctx context.Context,
 
 	receivedSharesByResourceID := make(map[string][]*ocm.ReceivedShare, len(receivedShares))
 	for _, receivedShare := range receivedShares {
-		rIDStr := receivedShare.GetRemoteShareId()
+		rIDStr := receivedShare.GetId().GetOpaqueId()
 		receivedSharesByResourceID[rIDStr] = append(receivedSharesByResourceID[rIDStr], receivedShare)
 	}
 
@@ -905,7 +905,7 @@ func fillDriveItemPropertiesFromReceivedOCMShare(ctx context.Context, logger *lo
 		driveItem.SetId(storagespace.FormatResourceID(&storageprovider.ResourceId{
 			StorageId: utils.OCMStorageProviderID,
 			SpaceId:   utils.OCMStorageSpaceID,
-			OpaqueId:  oldestReceivedShare.GetRemoteShareId(),
+			OpaqueId:  oldestReceivedShare.GetId().GetOpaqueId(),
 		}))
 
 	}
