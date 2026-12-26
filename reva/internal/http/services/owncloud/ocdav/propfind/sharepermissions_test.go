@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	sprovider "github.com/cs3org/go-cs3apis/cs3/storage/provider/v1beta1"
+	typesv1beta1 "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/opencloud-eu/opencloud/reva/internal/http/services/owncloud/ocdav/net"
 	"github.com/opencloud-eu/opencloud/reva/internal/http/services/owncloud/ocdav/propfind"
 	"github.com/opencloud-eu/opencloud/reva/pkg/conversions"
@@ -35,4 +36,29 @@ var _ = DescribeTable("share-permissions of a file in a folder with edit rights"
 	},
 	Entry("federated share", "/remote.php/dav/ocm", "11"),
 	Entry("own file", "/dav/files/alice", "3"),
+)
+
+var _ = DescribeTable("permissions of a shared resource",
+	func(baseURI string, resourceType sprovider.ResourceType, role *conversions.Role, want string) {
+		pf, _, err := propfind.ReadPropfind(strings.NewReader(
+			`<d:propfind xmlns:d="DAV:"><d:prop><oc:permissions xmlns:oc="http://owncloud.org/ns"/></d:prop></d:propfind>`))
+		Expect(err).ToNot(HaveOccurred())
+		resource := &sprovider.ResourceInfo{
+			Id:            &sprovider.ResourceId{StorageId: "s", SpaceId: "p", OpaqueId: "o"},
+			Path:          "a",
+			Type:          resourceType,
+			PermissionSet: role.CS3ResourcePermissions(),
+			// the public storage provider adds the share to everything below /dav/ocm and /dav/public-files
+			Opaque: &typesv1beta1.Opaque{Map: map[string]*typesv1beta1.OpaqueEntry{"link-share": {Decoder: "json", Value: []byte(`{}`)}}},
+		}
+
+		ctx := context.WithValue(context.Background(), net.CtxKeyBaseURI, baseURI)
+		res, err := propfind.MultistatusResponse(ctx, &pf, []*sprovider.ResourceInfo{resource}, "", "", nil, false, nil, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(res)).To(ContainSubstring("<oc:permissions>" + want + "</oc:permissions>"))
+	},
+	Entry("read-only federated file", "/remote.php/dav/ocm", sprovider.ResourceType_RESOURCE_TYPE_FILE, conversions.NewViewerRole(), "S"),
+	Entry("read-only federated folder", "/remote.php/dav/ocm", sprovider.ResourceType_RESOURCE_TYPE_CONTAINER, conversions.NewViewerRole(), "S"),
+	Entry("federated file with edit rights", "/remote.php/dav/ocm", sprovider.ResourceType_RESOURCE_TYPE_FILE, conversions.NewEditorRole(), "SDNVW"),
+	Entry("read-only public link", "/dav/public-files", sprovider.ResourceType_RESOURCE_TYPE_FILE, conversions.NewViewerRole(), ""),
 )
