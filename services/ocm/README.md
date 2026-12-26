@@ -29,11 +29,11 @@ OCM servers can sign the invites, shares and notifications they send each other.
 OCM_HTTP_SIG_ENABLED=true
 ```
 
-OpenCloud then signs what it sends, except to servers that only know the older signatures, like Nextcloud 31 to 34, verifies the signatures of the invites and shares it receives and publishes its public key at `/.well-known/jwks.json`. `OC_URL` has to be the public HTTPS address of the instance, since the signatures cover it.
+OpenCloud then signs what it sends, except to servers that only know the older signatures, like Nextcloud 31 to 34, verifies the signatures of what it receives and publishes its public key at `/.well-known/jwks.json`. `OC_URL` has to be the public HTTPS address of the instance, since the signatures cover it.
 
 *   `OCM_HTTP_SIG_KEY_FILE` is the private key, by default `$OC_BASE_DATA_PATH/ocm/httpsig-ed25519.pem`. It is created on the first start. Keep it on persistent storage.
-*   `OCM_HTTP_SIG_MODE=permissive` is the default. Invites and shares without a signature are only accepted from servers that do not announce signing.
-*   `OCM_HTTP_SIG_MODE=strict` refuses every invite and share without a valid signature. It also refuses all notifications about changed or removed shares, because these do not name their sender. Changes made on the other server then only take effect there.
+*   `OCM_HTTP_SIG_MODE=permissive` is the default. Requests without a signature are only accepted from servers that do not announce signing.
+*   `OCM_HTTP_SIG_MODE=strict` refuses every request without a valid signature. It also refuses notifications in the format of OpenCloud 9.3, because these do not name their sender. Changes made on such a server then only take effect there.
 
 Three things to know about Nextcloud 35:
 
@@ -50,6 +50,12 @@ http_sig_private_peers:
 ```
 
 The name has no `https://` and no `:443`, other ports belong to it. The address always needs its port.
+
+### Notifications
+
+When the rights of a share change or it is removed, OpenCloud tells the server that received it. With signing turned on, a server that announces `notifications` gets them signed and in the format of the OCM specification. All others get the format of OpenCloud 9.3, and so does everyone while signing is off.
+
+A change always takes effect here, also if the other server cannot be reached. Notifications are not repeated.
 
 ## Trust Between Instances
 
