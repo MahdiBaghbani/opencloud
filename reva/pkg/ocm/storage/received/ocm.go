@@ -511,7 +511,62 @@ func (d *driver) Download(ctx context.Context, ref *provider.Reference, openRead
 	}
 
 	reader, err := client.ReadStream(rel)
-	return md, reader, ownerRefusal(err)
+	if err != nil {
+		return md, nil, ownerRefusal(err)
+	}
+	return md, &rangeReader{ReadCloser: reader, client: client, path: rel, size: int64(md.GetSize())}, nil
+}
+
+// rangeReader reads a file of a share. For a part of the file, Seek asks the owner's server again
+// with a Range header. Without it only whole files could be read.
+type rangeReader struct {
+	io.ReadCloser
+	client *gowebdav.Client
+	path   string
+	size   int64
+	moved  bool
+
+	// a cancelled download closes the reader while its goroutine may still read or seek
+	mu     sync.Mutex // guards ReadCloser and closed
+	closed bool
+}
+
+func (r *rangeReader) Read(p []byte) (int, error) {
+	r.moved = true
+	r.mu.Lock()
+	body := r.ReadCloser
+	r.mu.Unlock()
+	return body.Read(p)
+}
+
+func (r *rangeReader) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	return r.ReadCloser.Close()
+}
+
+func (r *rangeReader) Seek(offset int64, whence int) (int64, error) {
+	if whence != io.SeekStart {
+		return 0, errtypes.NotSupported("ocm: only seeking from the start is supported")
+	}
+	if offset == 0 && !r.moved {
+		return 0, nil
+	}
+	// with the length an owner that sends the whole file anyway works too
+	part, err := r.client.ReadStreamRange(r.path, offset, r.size-offset)
+	if err != nil {
+		return 0, ownerRefusal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		_ = part.Close()
+		return 0, fs.ErrClosed
+	}
+	_ = r.ReadCloser.Close()
+	r.ReadCloser, r.moved = part, true
+	return offset, nil
 }
 
 func (d *driver) GetPathByID(ctx context.Context, id *provider.ResourceId) (string, error) {
