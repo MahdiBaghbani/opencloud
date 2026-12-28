@@ -22,15 +22,19 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
 	invitepb "github.com/cs3org/go-cs3apis/cs3/ocm/invite/v1beta1"
+	"github.com/google/renameio/v2"
 	"github.com/opencloud-eu/opencloud/reva/pkg/appctx"
 	"github.com/opencloud-eu/opencloud/reva/pkg/errtypes"
 	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/invite"
@@ -39,6 +43,7 @@ import (
 	"github.com/opencloud-eu/opencloud/reva/pkg/utils/cfg"
 	"github.com/opencloud-eu/opencloud/reva/pkg/utils/list"
 	"github.com/pkg/errors"
+	"golang.org/x/sys/unix"
 )
 
 type inviteModel struct {
@@ -126,28 +131,66 @@ func loadOrCreate(file string) (*inviteModel, error) {
 	return model, nil
 }
 
-func (model *inviteModel) save() error {
-	data, err := json.Marshal(model)
+// save publishes the candidate under the caller's lock only after replacing the file.
+func (m *manager) save(next inviteModel) error {
+	data, err := json.Marshal(&next)
 	if err != nil {
 		return errors.Wrap(err, "error encoding invite data to json")
 	}
 
-	if err := os.WriteFile(model.File, data, 0644); err != nil {
-		return errors.Wrap(err, "error writing invite data to file: "+model.File)
+	if err := replaceFile(next.File, data); err != nil {
+		return errors.Wrap(err, "error writing invite data to file: "+next.File)
 	}
 
+	m.model = &next
 	return nil
+}
+
+func replaceFile(path string, data []byte) error {
+	// Replace the target, leaving a configured symlink in place.
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("invite storage is not a regular file")
+	}
+	// Rename only checks directory permissions. Respect a read-only file too.
+	if err := unix.Access(target, unix.W_OK); err != nil {
+		return err
+	}
+
+	f, err := renameio.NewPendingFile(target, renameio.WithTempDir(filepath.Dir(target)))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Cleanup() }()
+
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if err := f.Chown(int(st.Uid), int(st.Gid)); err != nil {
+		return err
+	}
+	if err := f.Chmod(info.Mode()); err != nil {
+		return err
+	}
+	return f.CloseAtomicallyReplace()
 }
 
 func (m *manager) AddToken(ctx context.Context, token *invitepb.InviteToken) error {
 	m.Lock()
 	defer m.Unlock()
 
-	m.model.Invites[token.GetToken()] = token
-	if err := m.model.save(); err != nil {
-		return errors.Wrap(err, "json: error saving model")
-	}
-	return nil
+	next := *m.model
+	next.Invites = maps.Clone(next.Invites)
+	next.Invites[token.GetToken()] = token
+	return m.save(next)
 }
 
 func (m *manager) GetToken(ctx context.Context, token string) (*invitepb.InviteToken, error) {
@@ -181,17 +224,18 @@ func (m *manager) AddRemoteUser(ctx context.Context, initiator *userpb.UserId, r
 	m.Lock()
 	defer m.Unlock()
 
-	for _, acceptedUser := range m.model.AcceptedUsers[initiator.GetOpaqueId()] {
+	id := initiator.GetOpaqueId()
+	users := m.model.AcceptedUsers[id]
+	for _, acceptedUser := range users {
 		if acceptedUser.Id.GetOpaqueId() == remoteUser.Id.OpaqueId && idpsEqual(acceptedUser.Id.GetIdp(), remoteUser.Id.Idp) {
 			return invite.ErrUserAlreadyAccepted
 		}
 	}
 
-	m.model.AcceptedUsers[initiator.GetOpaqueId()] = append(m.model.AcceptedUsers[initiator.GetOpaqueId()], remoteUser)
-	if err := m.model.save(); err != nil {
-		return errors.Wrap(err, "json: error saving model")
-	}
-	return nil
+	next := *m.model
+	next.AcceptedUsers = maps.Clone(next.AcceptedUsers)
+	next.AcceptedUsers[id] = append(slices.Clone(users), remoteUser)
+	return m.save(next)
 }
 
 func idpsEqual(idp1, idp2 string) bool {
@@ -261,17 +305,14 @@ func (m *manager) DeleteRemoteUser(ctx context.Context, initiator *userpb.UserId
 	m.Lock()
 	defer m.Unlock()
 
-	acceptedUsers, ok := m.model.AcceptedUsers[initiator.GetOpaqueId()]
-	if !ok {
-		return nil
-	}
-
-	for i, user := range acceptedUsers {
+	id := initiator.GetOpaqueId()
+	users := m.model.AcceptedUsers[id]
+	for i, user := range users {
 		if (user.Id.GetOpaqueId() == remoteUser.OpaqueId) && (remoteUser.Idp == "" || user.Id.GetIdp() == remoteUser.Idp) {
-			acceptedUsers = list.Remove(acceptedUsers, i)
-			m.model.AcceptedUsers[initiator.GetOpaqueId()] = acceptedUsers
-			_ = m.model.save()
-			return nil
+			next := *m.model
+			next.AcceptedUsers = maps.Clone(next.AcceptedUsers)
+			next.AcceptedUsers[id] = list.Remove(slices.Clone(users), i)
+			return m.save(next)
 		}
 	}
 	return nil

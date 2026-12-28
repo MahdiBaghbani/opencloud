@@ -30,18 +30,13 @@ import (
 	typespb "github.com/cs3org/go-cs3apis/cs3/types/v1beta1"
 	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/invite"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func setupTestManager(t *testing.T) *manager {
-	// Create a temporary file for the test
-	tmpDir, err := os.MkdirTemp("", "invite-manager-test")
-	if err != nil {
-		t.Fatalf("error creating temp file: %v", err)
-	}
-
-	// Initialize a new manager with the temp file
+	t.Helper()
 	config := map[string]interface{}{
-		"file": filepath.Join(tmpDir, "ocm-invites.json"),
+		"file": filepath.Join(t.TempDir(), "ocm-invites.json"),
 	}
 	mgr, err := New(config)
 	if err != nil {
@@ -49,6 +44,70 @@ func setupTestManager(t *testing.T) *manager {
 	}
 
 	return mgr.(*manager)
+}
+
+func TestFailedSaveAndRetry(t *testing.T) {
+	mgr := setupTestManager(t)
+	ctx := t.Context()
+	owner := &userpb.UserId{OpaqueId: "alice"}
+	first := &userpb.User{Id: &userpb.UserId{OpaqueId: "bob"}}
+	second := &userpb.User{Id: &userpb.UserId{OpaqueId: "carol"}}
+	third := &userpb.User{Id: &userpb.UserId{OpaqueId: "dave"}}
+	token := &invitepb.InviteToken{Token: "invite"}
+	require.NoError(t, mgr.AddRemoteUser(ctx, owner, first))
+	require.NoError(t, mgr.AddRemoteUser(ctx, owner, second))
+
+	file := mgr.config.File
+	before, err := loadOrCreate(file)
+	require.NoError(t, err)
+	dir := filepath.Dir(file)
+	require.NoError(t, os.Rename(dir, dir+".offline"))
+	assert.Error(t, mgr.AddToken(ctx, token))
+	assert.Error(t, mgr.AddRemoteUser(ctx, owner, third))
+	assert.Error(t, mgr.DeleteRemoteUser(ctx, owner, first.Id))
+	require.NoError(t, os.Rename(dir+".offline", dir))
+	assert.Equal(t, before, mgr.model)
+
+	// A later save must not persist any of the failed changes.
+	other := &invitepb.InviteToken{Token: "other"}
+	require.NoError(t, mgr.AddToken(ctx, other))
+	reopened, err := loadOrCreate(file)
+	require.NoError(t, err)
+	before.Invites[other.Token] = other
+	assert.Equal(t, before, reopened)
+
+	require.NoError(t, mgr.AddToken(ctx, token))
+	require.NoError(t, mgr.AddRemoteUser(ctx, owner, third))
+	require.NoError(t, mgr.DeleteRemoteUser(ctx, owner, first.Id))
+	reopened, err = loadOrCreate(file)
+	require.NoError(t, err)
+	assert.Equal(t, mgr.model, reopened)
+	assert.Equal(t, token, reopened.Invites[token.Token])
+	assert.ElementsMatch(t, []*userpb.User{second, third}, reopened.AcceptedUsers[owner.OpaqueId])
+}
+
+func TestSaveReplacesSymlinkTarget(t *testing.T) {
+	mgr := setupTestManager(t)
+	file := mgr.config.File
+	target := file + ".data"
+	require.NoError(t, os.Rename(file, target))
+	require.NoError(t, os.Chmod(target, 0640))
+	require.NoError(t, os.Symlink(filepath.Base(target), file))
+	before, err := os.Stat(target)
+	require.NoError(t, err)
+
+	token := &invitepb.InviteToken{Token: "invite"}
+	require.NoError(t, mgr.AddToken(t.Context(), token))
+	link, err := os.Readlink(file)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Base(target), link)
+	after, err := os.Stat(target)
+	require.NoError(t, err)
+	assert.False(t, os.SameFile(before, after))
+	assert.Equal(t, before.Mode(), after.Mode())
+	reopened, err := loadOrCreate(file)
+	require.NoError(t, err)
+	assert.Equal(t, token, reopened.Invites[token.Token])
 }
 
 func TestAddToken(t *testing.T) {
