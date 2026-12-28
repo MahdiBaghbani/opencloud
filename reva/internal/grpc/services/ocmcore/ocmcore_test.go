@@ -62,15 +62,21 @@ func TestUpdateOCMCoreShareTakesOnlyWebDAVPermissions(t *testing.T) {
 	// the notification carries a full protocol set, only its webdav permissions may land
 	o := &typespb.Opaque{}
 	utils.AppendPlainToOpaque(o, "grantee", "alice@cloud.example.com")
-	updated, err := core.UpdateOCMCoreShare(ctx, &ocmcorepb.UpdateOCMCoreShareRequest{
+	update := &ocmcorepb.UpdateOCMCoreShareRequest{
 		OcmShareId: created.GetId(),
 		Protocols: []*ocm.Protocol{
 			ocmshare.NewWebDAVProtocol("https://attacker.example.net/dav", "other-secret", write),
 		},
 		Opaque: o,
-	})
-	require.NoError(t, err)
-	require.Equal(t, rpc.Code_CODE_OK, updated.GetStatus().GetCode())
+	}
+	stream := &recordingStream{}
+	ocmcore.SetEventStream(svc, stream)
+	for range 2 {
+		updated, err := core.UpdateOCMCoreShare(ctx, update)
+		require.NoError(t, err)
+		require.Equal(t, rpc.Code_CODE_OK, updated.GetStatus().GetCode())
+	}
+	require.Len(t, stream.published, 1)
 
 	repo, err := jsonrepo.New(map[string]any{"file": file})
 	require.NoError(t, err)

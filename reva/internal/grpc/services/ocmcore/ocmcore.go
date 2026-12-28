@@ -41,8 +41,6 @@ import (
 	"github.com/opencloud-eu/opencloud/reva/pkg/utils/cfg"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 func init() {
@@ -225,15 +223,12 @@ func (s *service) UpdateOCMCoreShare(ctx context.Context, req *ocmcore.UpdateOCM
 	if err != nil {
 		return &ocmcore.UpdateOCMCoreShareResponse{Status: status.NewStatusFromErrType(ctx, "error updating remote ocm share", err)}, nil
 	}
-	protocols, changed := mergePermissions(received.GetProtocols(), permissions)
-	if !changed {
-		return &ocmcore.UpdateOCMCoreShareResponse{Status: status.NewOK(ctx)}, nil
-	}
-	_, err = s.repo.UpdateReceivedShare(ctx, &userpb.User{Id: received.GetGrantee().GetUserId()}, &ocm.ReceivedShare{
-		Id: received.GetId(), Protocols: protocols,
-	}, &fieldmaskpb.FieldMask{Paths: []string{"protocols"}})
+	changed, err := s.repo.UpdateReceivedSharePermissions(ctx, received.GetGrantee().GetUserId(), received.GetId(), permissions)
 	if err != nil {
 		return &ocmcore.UpdateOCMCoreShareResponse{Status: status.NewStatusFromErrType(ctx, "error updating remote ocm share", err)}, nil
+	}
+	if !changed {
+		return &ocmcore.UpdateOCMCoreShareResponse{Status: status.NewOK(ctx)}, nil
 	}
 	s.publish(ctx, events.OCMCoreShareUpdated{
 		ShareID:      received.GetId().GetOpaqueId(),
@@ -264,20 +259,6 @@ func notifiedPermissions(req *ocmcore.UpdateOCMCoreShareRequest, folder bool) (*
 		}
 	}
 	return nil, nil
-}
-
-// mergePermissions replaces only the webdav permissions, so a notification cannot replace the uri, the
-// shared secret or other protocols of the stored share. It also tells if anything changed.
-func mergePermissions(stored []*ocm.Protocol, permissions *ocm.SharePermissions) (protocols []*ocm.Protocol, changed bool) {
-	for _, p := range stored {
-		if wd := p.GetWebdavOptions(); wd != nil && permissions != nil && !proto.Equal(wd.GetPermissions(), permissions) {
-			p = proto.CloneOf(p)
-			p.GetWebdavOptions().Permissions = permissions
-			changed = true
-		}
-		protocols = append(protocols, p)
-	}
-	return protocols, changed
 }
 
 func (s *service) DeleteOCMCoreShare(ctx context.Context, req *ocmcore.DeleteOCMCoreShareRequest) (*ocmcore.DeleteOCMCoreShareResponse, error) {

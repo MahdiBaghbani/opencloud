@@ -4,11 +4,14 @@
 package ocminvitemanager
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/client"
@@ -20,9 +23,6 @@ func TestSigningKeyIsUsed(t *testing.T) {
 	key := filepath.Join(t.TempDir(), "key.pem")
 	_, err := httpsig.LoadOrCreateKey(key)
 	require.NoError(t, err)
-	var signature string
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { signature = r.Header.Get("Signature") }))
-	defer server.Close()
 
 	for path, signed := range map[string]bool{"": false, key: true} {
 		s, err := New(map[string]any{
@@ -30,7 +30,18 @@ func TestSigningKeyIsUsed(t *testing.T) {
 			"drivers": map[string]any{"json": map[string]any{"file": filepath.Join(t.TempDir(), "data.json")}},
 		}, nil, nil)
 		require.NoError(t, err)
-		_, _ = s.(*service).ocmClient.InviteAccepted(t.Context(), server.URL, &client.InviteAcceptedRequest{})
-		require.Equal(t, signed, signature != "")
+
+		var posts atomic.Int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /invite-accepted", func(w http.ResponseWriter, r *http.Request) {
+			posts.Add(1)
+			assert.Equal(t, signed, r.Header.Get("Signature") != "")
+			assert.NoError(t, json.NewEncoder(w).Encode(client.User{UserID: "alice"}))
+		})
+		server := httptest.NewServer(mux)
+		_, err = s.(*service).ocmClient.InviteAccepted(t.Context(), server.URL, &client.InviteAcceptedRequest{})
+		server.Close()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, posts.Load())
 	}
 }

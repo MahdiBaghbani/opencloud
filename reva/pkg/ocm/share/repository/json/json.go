@@ -34,6 +34,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	"google.golang.org/genproto/protobuf/field_mask"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/opencloud-eu/opencloud/reva/pkg/errtypes"
 	"github.com/opencloud-eu/opencloud/reva/pkg/ocm/peer"
@@ -605,6 +606,39 @@ func (m *mgr) GetReceivedShareBySender(_ context.Context, host, remoteShareID st
 		}
 	}
 	return nil, share.ErrShareNotFound
+}
+
+func (m *mgr) UpdateReceivedSharePermissions(_ context.Context, grantee *userpb.UserId, id *ocm.ShareId, permissions *ocm.SharePermissions) (bool, error) {
+	if permissions == nil {
+		return false, nil
+	}
+	m.Lock()
+	defer m.Unlock()
+
+	if err := m.load(); err != nil {
+		return false, err
+	}
+	s := m.model.ReceivedShares[id.GetOpaqueId()]
+	if s.GetGrantee().GetType() != provider.GranteeType_GRANTEE_TYPE_USER || !utils.UserEqual(grantee, s.GetGrantee().GetUserId()) {
+		return false, share.ErrShareNotFound
+	}
+
+	// Another notification may have already applied this change since the sender lookup.
+	changed := false
+	for _, p := range s.GetProtocols() {
+		if wd := p.GetWebdavOptions(); wd != nil && !proto.Equal(wd.GetPermissions(), permissions) {
+			wd.Permissions = permissions
+			changed = true
+		}
+	}
+	if !changed {
+		return false, nil
+	}
+	s.Mtime = utils.TSNow()
+	if err := m.save(); err != nil {
+		return false, errors.Wrap(err, "error saving model")
+	}
+	return true, nil
 }
 
 func (m *mgr) DeleteReceivedShare(ctx context.Context, user *userpb.User, ref *ocm.ShareReference) error {

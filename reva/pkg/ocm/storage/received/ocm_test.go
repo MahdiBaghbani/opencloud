@@ -116,11 +116,13 @@ func TestOwnerRefusal(t *testing.T) {
 	for name, tc := range map[string]struct {
 		op      func(context.Context, storage.FS) error
 		answers map[string]int
+		want    rpc.Code
 	}{
-		"delete refused":   {del, map[string]int{"DELETE": 403}},
-		"secret refused":   {stat, map[string]int{"PROPFIND": 401}},
-		"download refused": {download, map[string]int{"PROPFIND": 207, "GET": 403}},
-		"lock refused":     {lock, map[string]int{"LOCK": 403}},
+		"delete refused":   {del, map[string]int{"DELETE": 403}, rpc.Code_CODE_PERMISSION_DENIED},
+		"secret refused":   {stat, map[string]int{"PROPFIND": 401}, rpc.Code_CODE_PERMISSION_DENIED},
+		"download refused": {download, map[string]int{"PROPFIND": 207, "GET": 403}, rpc.Code_CODE_PERMISSION_DENIED},
+		"download gone":    {download, map[string]int{"PROPFIND": 207, "GET": 404}, rpc.Code_CODE_NOT_FOUND},
+		"lock refused":     {lock, map[string]int{"LOCK": 403}, rpc.Code_CODE_PERMISSION_DENIED},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fs, ctx := mountShare(t, provider.ResourceType_RESOURCE_TYPE_CONTAINER, func(w http.ResponseWriter, r *http.Request) {
@@ -132,7 +134,7 @@ func TestOwnerRefusal(t *testing.T) {
 
 			err := tc.op(ctx, fs)
 
-			require.Equal(t, rpc.Code_CODE_PERMISSION_DENIED, status.NewStatusFromErrType(ctx, "", err).GetCode(), "%v", err)
+			require.Equal(t, tc.want, status.NewStatusFromErrType(ctx, "", err).GetCode(), "%v", err)
 		})
 	}
 }

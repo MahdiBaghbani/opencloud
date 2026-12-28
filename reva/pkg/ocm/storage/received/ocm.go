@@ -311,6 +311,13 @@ func ownerRefusal(err error) error {
 	return err
 }
 
+func ownerReadError(ref *provider.Reference, err error) error {
+	if gowebdav.IsErrNotFound(err) {
+		return errtypes.NotFound(ref.GetPath())
+	}
+	return ownerRefusal(err)
+}
+
 func (d *driver) CreateDir(ctx context.Context, ref *provider.Reference) (*storage.CreateDirResult, error) {
 	client, _, rel, err := d.webdavClient(ctx, nil, ref)
 	if err != nil {
@@ -478,10 +485,7 @@ func (d *driver) GetMD(ctx context.Context, ref *provider.Reference, _ []string,
 
 	info, err := client.StatWithProps(rel, []string{}) // request all properties by giving an empty list
 	if err != nil {
-		if gowebdav.IsErrNotFound(err) {
-			return nil, errtypes.NotFound(ref.GetPath())
-		}
-		return nil, ownerRefusal(err)
+		return nil, ownerReadError(ref, err)
 	}
 
 	return convertStatToResourceInfo(info, share, rel)
@@ -517,10 +521,7 @@ func (d *driver) Download(ctx context.Context, ref *provider.Reference, openRead
 
 	info, err := client.StatWithProps(rel, []string{}) // request all properties by giving an empty list
 	if err != nil {
-		if gowebdav.IsErrNotFound(err) {
-			return nil, nil, errtypes.NotFound(ref.GetPath())
-		}
-		return nil, nil, ownerRefusal(err)
+		return nil, nil, ownerReadError(ref, err)
 	}
 	md, err := convertStatToResourceInfo(info, share, rel)
 	if err != nil {
@@ -533,7 +534,7 @@ func (d *driver) Download(ctx context.Context, ref *provider.Reference, openRead
 
 	reader, err := client.ReadStream(rel)
 	if err != nil {
-		return md, nil, ownerRefusal(err)
+		return md, nil, ownerReadError(ref, err)
 	}
 	return md, &rangeReader{ReadCloser: reader, client: client, path: rel, size: int64(md.GetSize())}, nil
 }
