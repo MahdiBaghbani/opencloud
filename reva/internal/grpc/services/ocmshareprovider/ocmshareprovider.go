@@ -162,7 +162,7 @@ func (s *service) UnprotectedEndpoints() []string {
 }
 
 func getResourceType(info *providerpb.ResourceInfo) string {
-	switch info.Type {
+	switch info.GetType() {
 	case providerpb.ResourceType_RESOURCE_TYPE_FILE:
 		return "file"
 	case providerpb.ResourceType_RESOURCE_TYPE_CONTAINER:
@@ -261,7 +261,9 @@ func (s *service) CreateOCMShare(ctx context.Context, req *ocm.CreateOCMShareReq
 	}
 
 	// 1. persist the share in the repository
+	resourceType := getResourceType(info)
 	ocmshare := &ocm.Share{
+		Opaque:        utils.AppendPlainToOpaque(nil, "resourceType", resourceType),
 		Token:         tkn,
 		Name:          filepath.Base(info.Path),
 		ResourceId:    req.ResourceId,
@@ -312,7 +314,7 @@ func (s *service) CreateOCMShare(ctx context.Context, req *ocm.CreateOCMShareReq
 		Sender:            sender,
 		SenderDisplayName: user.DisplayName,
 		ShareType:         "user",
-		ResourceType:      getResourceType(info),
+		ResourceType:      resourceType,
 		Protocols:         s.getProtocols(ctx, ocmshare),
 	}
 
@@ -380,7 +382,7 @@ func (s *service) RemoveOCMShare(ctx context.Context, req *ocm.RemoveOCMShareReq
 	err = s.notify(ctx, ocmd.SHARE_UNSHARED, getShareRes.GetShare())
 	if err != nil {
 		// Continue even if the notification fails. The share has been removed locally.
-		appctx.GetLogger(ctx).Err(err).Msg("error notifying ocm remote provider")
+		appctx.GetLogger(ctx).Err(err).Str("notificationType", ocmd.SHARE_UNSHARED).Msg("error notifying ocm remote provider")
 	}
 
 	return &ocm.RemoveOCMShareResponse{
@@ -486,7 +488,7 @@ func (s *service) UpdateOCMShare(ctx context.Context, req *ocm.UpdateOCMShareReq
 	err = s.notify(ctx, ocmd.SHARE_CHANGE_PERMISSION, uShare)
 	if err != nil {
 		// Continue even if the notification fails. The new rights apply here in any case.
-		appctx.GetLogger(ctx).Err(err).Msg("error notifying ocm remote provider")
+		appctx.GetLogger(ctx).Err(err).Str("notificationType", ocmd.SHARE_CHANGE_PERMISSION).Msg("error notifying ocm remote provider")
 	}
 
 	return &ocm.UpdateOCMShareResponse{
@@ -573,9 +575,10 @@ func (s *service) notify(ctx context.Context, notificationType string, share *oc
 	if notificationType == ocmd.SHARE_CHANGE_PERMISSION {
 		protocols = s.getProtocols(ctx, share)
 	}
-	req := &client.NotificationRequest{NotificationType: notificationType, ResourceType: "file"}
+	req := &client.NotificationRequest{NotificationType: notificationType}
 	if !standard {
 		// OpenCloud 9.3 doesn't announce notifications and only knows this format, with type "file" for folders too
+		req.ResourceType = "file"
 		req.ProviderId = share.GetId().GetOpaqueId()
 		req.Notification = &client.Notification{Grantee: share.GetGrantee().GetUserId().GetOpaqueId(), Protocols: protocols}
 		return s.client.NotifyRemote(ctx, ocmEndpoint, req)
@@ -586,14 +589,24 @@ func (s *service) notify(ctx context.Context, notificationType string, share *oc
 			file.Permissions = append([]string{}, webdav.Permissions...)
 		}
 	}
-	gatewayClient, err := s.gatewaySelector.Next()
-	if err != nil {
-		return err
-	}
-	// The share doesn't tell whether it is a file or a folder. If the resource is gone it stays "file".
-	stat, err := gatewayClient.Stat(ctx, &providerpb.StatRequest{Ref: &providerpb.Reference{ResourceId: share.GetResourceId()}})
-	if err == nil && stat.GetStatus().GetCode() == rpc.Code_CODE_OK {
+	req.ResourceType = utils.ReadPlainFromOpaque(share.GetOpaque(), "resourceType")
+	if req.ResourceType == "" {
+		// Older shares did not record the type sent with the offer.
+		gatewayClient, err := s.gatewaySelector.Next()
+		if err != nil {
+			return errors.Wrapf(err, "cannot determine resource type for share %s", file.ProviderID)
+		}
+		stat, err := gatewayClient.Stat(ctx, &providerpb.StatRequest{Ref: &providerpb.Reference{ResourceId: share.GetResourceId()}})
+		if err != nil {
+			return errors.Wrapf(err, "cannot stat resource for share %s", file.ProviderID)
+		}
+		if code := stat.GetStatus().GetCode(); code != rpc.Code_CODE_OK {
+			return errors.Errorf("cannot stat resource for share %s: %s", file.ProviderID, code)
+		}
 		req.ResourceType = getResourceType(stat.GetInfo())
+	}
+	if req.ResourceType != "file" && req.ResourceType != "folder" {
+		return errors.Errorf("unknown resource type for share %s", file.ProviderID)
 	}
 	req.SenderDomain = s.conf.ProviderDomain
 	req.Notification = &client.Notification{File: file}

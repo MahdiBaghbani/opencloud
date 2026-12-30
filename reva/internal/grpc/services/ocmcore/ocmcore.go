@@ -139,7 +139,12 @@ func (s *service) CreateOCMCoreShare(ctx context.Context, req *ocmcore.CreateOCM
 		Seconds: uint64(time.Now().Unix()),
 	}
 
+	var offered *typespb.Opaque
+	if kind := utils.ReadPlainFromOpaque(req.GetOpaque(), "resourceType"); kind == "file" || kind == "folder" {
+		offered = utils.AppendPlainToOpaque(nil, "resourceType", kind)
+	}
 	share, err := s.repo.StoreReceivedShare(ctx, &ocm.ReceivedShare{
+		Opaque:        offered,
 		RemoteShareId: req.ResourceId,
 		Name:          req.Name,
 		Grantee: &providerpb.Grantee{
@@ -204,7 +209,24 @@ func (s *service) notifiedShare(ctx context.Context, o *typespb.Opaque, id strin
 		if u, ok := ctxpkg.ContextGetUser(ctx); !ok || u.GetId().GetType() != userpb.UserType_USER_TYPE_SERVICE {
 			return nil, errtypes.PermissionDenied("only for the service account")
 		}
-		return s.repo.GetReceivedShareBySender(ctx, sender, id)
+		received, err := s.repo.GetReceivedShareBySender(ctx, sender, id)
+		if err != nil {
+			return nil, err
+		}
+		kind := utils.ReadPlainFromOpaque(received.GetOpaque(), "resourceType")
+		if kind == "" {
+			// Older shares kept only the type used for the mount.
+			switch received.GetResourceType() {
+			case providerpb.ResourceType_RESOURCE_TYPE_FILE:
+				kind = "file"
+			case providerpb.ResourceType_RESOURCE_TYPE_CONTAINER:
+				kind = "folder"
+			}
+		}
+		if kind == "" || kind != utils.ReadPlainFromOpaque(o, "resourceType") {
+			return nil, errtypes.NotFound("no share of this resource type")
+		}
+		return received, nil
 	}
 	grantee := utils.ReadPlainFromOpaque(o, "grantee")
 	if grantee == "" {

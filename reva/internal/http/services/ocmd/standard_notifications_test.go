@@ -29,6 +29,8 @@ func TestStandardNotifications(t *testing.T) {
 		return strings.Replace(body, part, "", 1)
 	}
 	other := func(kind string) string { return strings.Replace(unshared, "SHARE_UNSHARED", kind, 1) }
+	rights := func(value string) string { return strings.Replace(changed, `["read", "write"]`, value, 1) }
+	clearRights := without(rights("[]"), `"shareType": "user", `)
 	for name, tc := range map[string]struct {
 		body    string
 		key     *httpsig.Key
@@ -40,9 +42,15 @@ func TestStandardNotifications(t *testing.T) {
 		"unshared":                 {body: unshared, key: from.key, want: 201, applied: 1},
 		"changed":                  {body: changed, key: from.key, want: 201, applied: 1},
 		"changed without rights":   {body: without(changed, `, "permissions": ["read", "write"]`), key: from.key, want: 201},
-		"right we can't store":     {body: changed, key: from.key, answer: rpc.Code_CODE_UNIMPLEMENTED, want: 501, applied: 1},
+		"clear rights":             {body: clearRights, key: from.key, want: 201, applied: 1},
+		"null rights":              {body: rights("null"), key: from.key, want: 400},
+		"null right":               {body: rights(`["read", null]`), key: from.key, want: 400},
+		"empty right":              {body: rights(`[""]`), key: from.key, want: 400},
+		"right we can't store":     {body: rights(`["unknown"]`), key: from.key, answer: rpc.Code_CODE_UNIMPLEMENTED, want: 501, applied: 1},
 		"folder called a file":     {body: strings.NewReplacer("folder", "file", "write", `create", "update`).Replace(changed), key: from.key, want: 201, applied: 1},
 		"group share":              {body: strings.Replace(changed, `"user"`, `"group"`, 1), key: from.key, want: 404},
+		"empty share type":         {body: strings.Replace(changed, `"user"`, `""`, 1), key: from.key, want: 400},
+		"null share type":          {body: strings.Replace(unshared, `"notification":`, `"shareType": null, "notification":`, 1), key: from.key, want: 400},
 		"not found":                {body: unshared, key: from.key, answer: rpc.Code_CODE_NOT_FOUND, want: 404, applied: 1},
 		"failed":                   {body: unshared, key: from.key, answer: rpc.Code_CODE_INTERNAL, want: 500, applied: 1},
 		"unsigned":                 {body: unshared, want: 401},
@@ -52,6 +60,7 @@ func TestStandardNotifications(t *testing.T) {
 		"not implemented":          {body: other("REQUEST_RESHARE"), key: from.key, want: 501},
 		"no type":                  {body: without(unshared, `"notificationType": "SHARE_UNSHARED", `), key: from.key, want: 400},
 		"no resource type":         {body: without(changed, `"resourceType": "folder", `), key: from.key, want: 400},
+		"unknown resource type":    {body: strings.Replace(changed, "folder", "unknown", 1), key: from.key, want: 400},
 		"no share id":              {body: without(unshared, `"providerId": "42"`), key: from.key, want: 400},
 		"contact removed":          {body: contact, key: from.key, want: 201, applied: 1},
 		"contact, unsigned":        {body: contact, want: 401},
@@ -81,7 +90,12 @@ func TestStandardNotifications(t *testing.T) {
 				require.Equal(t, "42", g.shareID)
 				require.Equal(t, from.host, utils.ReadPlainFromOpaque(g.opaque, "sender"))
 				if tc.body == changed {
+					require.Equal(t, "folder", utils.ReadPlainFromOpaque(g.opaque, "resourceType"))
 					require.Equal(t, `["read","write"]`, string(g.opaque.GetMap()["permissions"].GetValue()))
+				} else if tc.body == unshared {
+					require.Equal(t, "file", utils.ReadPlainFromOpaque(g.opaque, "resourceType"))
+				} else if tc.body == clearRights {
+					require.Equal(t, `[]`, string(g.opaque.GetMap()["permissions"].GetValue()))
 				}
 			})
 		}

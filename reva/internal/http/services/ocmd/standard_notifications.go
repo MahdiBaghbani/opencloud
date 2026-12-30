@@ -5,8 +5,10 @@ package ocmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	userpb "github.com/cs3org/go-cs3apis/cs3/identity/user/v1beta1"
@@ -25,14 +27,14 @@ import (
 // standardNotification is a notification in the format of the OCM specification.
 // It names its sender, so it can be verified.
 type standardNotification struct {
-	Type         string `json:"notificationType"`
-	SenderDomain string `json:"senderDomain"`
-	ResourceType string `json:"resourceType"`
-	ShareType    string `json:"shareType"`
+	Type         string          `json:"notificationType"`
+	SenderDomain string          `json:"senderDomain"`
+	ResourceType string          `json:"resourceType"`
+	ShareType    json.RawMessage `json:"shareType"`
 	Notification struct {
 		File struct {
-			ProviderID  string   `json:"providerId"`
-			Permissions []string `json:"permissions"`
+			ProviderID  string          `json:"providerId"`
+			Permissions json.RawMessage `json:"permissions"`
 		} `json:"file"`
 		User struct {
 			UserID       string `json:"userId"`       // who removed the contact
@@ -45,17 +47,35 @@ type standardNotification struct {
 func (h *notifHandler) handleStandard(ctx context.Context, r *http.Request, body []byte, n *standardNotification) (*rpc.Status, error) {
 	file := n.Notification.File
 	aboutShare := n.Type == SHARE_UNSHARED || n.Type == SHARE_CHANGE_PERMISSION
+
+	var shareType string
+	if n.ShareType != nil {
+		err := json.Unmarshal(n.ShareType, &shareType)
+		if err != nil || (aboutShare && shareType == "") {
+			return status.NewInvalidArg(ctx, "shareType must be a non-empty string"), nil
+		}
+	}
+	var permissions []string
+	if file.Permissions != nil {
+		err := json.Unmarshal(file.Permissions, &permissions)
+		if err != nil || (aboutShare && (permissions == nil || slices.Contains(permissions, ""))) {
+			return status.NewInvalidArg(ctx, "file.permissions must be an array of non-empty strings"), nil
+		}
+	}
+
 	remote := ocmuser.DecodeRemoteUserFederatedID(&userpb.UserId{OpaqueId: n.Notification.User.UserID})
 	target := ocmuser.DecodeRemoteUserFederatedID(&userpb.UserId{OpaqueId: n.Notification.User.TargetUserID})
 	host, err := peer.Host(n.SenderDomain)
 	switch {
 	case err != nil:
 		return status.NewInvalidArg(ctx, "senderDomain is not in the form <host> or <host>:<port>"), nil
-	case n.Type == "" || (n.ResourceType == "" && n.ShareType == ""):
+	case n.Type == "" || (n.ResourceType == "" && shareType == ""):
 		return status.NewInvalidArg(ctx, "notificationType or resourceType is missing"), nil
 	case aboutShare && (n.ResourceType == "" || file.ProviderID == ""):
 		return status.NewInvalidArg(ctx, "resourceType or file.providerId is missing"), nil
-	case n.Type == CONTACT_REMOVED && (n.ShareType != "user" || remote.OpaqueId == "" || !strings.EqualFold(remote.Idp, host)):
+	case aboutShare && n.ResourceType != "file" && n.ResourceType != "folder":
+		return status.NewInvalidArg(ctx, "unsupported resourceType"), nil
+	case n.Type == CONTACT_REMOVED && (shareType != "user" || remote.OpaqueId == "" || !strings.EqualFold(remote.Idp, host)):
 		return status.NewInvalidArg(ctx, "shareType is not user, or user.userId is not a user of the sender"), nil
 	case n.Type == CONTACT_REMOVED && (target.OpaqueId == "" || !strings.EqualFold("https://"+target.Idp, strings.TrimSuffix(h.signatures.endpoint, "/"))):
 		return status.NewInvalidArg(ctx, "user.targetUserId is not a user of this server"), nil
@@ -84,7 +104,7 @@ func (h *notifHandler) handleStandard(ctx context.Context, r *http.Request, body
 		return status.NewUnauthenticated(ctx, err, "invalid HTTP signature"), nil
 	}
 
-	if n.ShareType != "" && n.ShareType != "user" && aboutShare {
+	if aboutShare && shareType != "" && shareType != "user" {
 		return status.NewNotFound(ctx, "there are only shares with users"), nil
 	}
 	ctx, err = utils.GetServiceUserContextWithContext(ctx, gatewayClient, h.serviceAccountID, h.serviceAccountSecret)
@@ -92,16 +112,17 @@ func (h *notifHandler) handleStandard(ctx context.Context, r *http.Request, body
 		return nil, err
 	}
 	o := utils.AppendPlainToOpaque(nil, "sender", host)
+	utils.AppendPlainToOpaque(o, "resourceType", n.ResourceType)
 	switch n.Type {
 	case SHARE_UNSHARED:
 		res, err := gatewayClient.DeleteOCMCoreShare(ctx, &ocmcore.DeleteOCMCoreShareRequest{Id: file.ProviderID, Opaque: o})
 		return res.GetStatus(), err
 	case SHARE_CHANGE_PERMISSION:
-		if file.Permissions == nil {
+		if permissions == nil {
 			// they are optional, without them nothing changed
 			return status.NewOK(ctx), nil
 		}
-		utils.AppendJSONToOpaque(o, "permissions", file.Permissions)
+		utils.AppendJSONToOpaque(o, "permissions", permissions)
 		res, err := gatewayClient.UpdateOCMCoreShare(ctx, &ocmcore.UpdateOCMCoreShareRequest{OcmShareId: file.ProviderID, Opaque: o})
 		return res.GetStatus(), err
 	case CONTACT_REMOVED:

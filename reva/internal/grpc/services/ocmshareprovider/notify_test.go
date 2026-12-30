@@ -37,25 +37,27 @@ import (
 // peerGateway is the gateway of the sharing server, and of the receiving one.
 type peerGateway struct {
 	gateway.GatewayAPIClient
-	endpoint string // of the receiving server
-	gone     bool   // the shared resource was removed
-	applied  []string
+	peer      *ocmprovider.ProviderInfo
+	gone      bool // the shared resource was removed
+	statCalls int
+	applied   []string
 }
 
 func (g *peerGateway) GetInfoByDomain(ctx context.Context, _ *ocmprovider.GetInfoByDomainRequest, _ ...grpc.CallOption) (*ocmprovider.GetInfoByDomainResponse, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, errors.New("this could hang forever")
 	}
-	return &ocmprovider.GetInfoByDomainResponse{Status: status.NewOK(ctx), ProviderInfo: &ocmprovider.ProviderInfo{Services: []*ocmprovider.Service{
-		{Endpoint: &ocmprovider.ServiceEndpoint{Type: &ocmprovider.ServiceType{Name: "OCM"}, Path: g.endpoint}},
-	}}}, nil
+	return &ocmprovider.GetInfoByDomainResponse{Status: status.NewOK(ctx), ProviderInfo: g.peer}, nil
 }
 
 func (g *peerGateway) Stat(ctx context.Context, _ *provider.StatRequest, _ ...grpc.CallOption) (*provider.StatResponse, error) {
+	g.statCalls++
 	if g.gone {
 		return &provider.StatResponse{Status: status.NewNotFound(ctx, "gone")}, nil
 	}
-	return &provider.StatResponse{Status: status.NewOK(ctx), Info: &provider.ResourceInfo{Type: provider.ResourceType_RESOURCE_TYPE_CONTAINER}}, nil
+	return &provider.StatResponse{Status: status.NewOK(ctx), Info: &provider.ResourceInfo{
+		Type: provider.ResourceType_RESOURCE_TYPE_CONTAINER, Owner: ctxpkg.ContextMustGetUser(ctx).Id, Path: "/docs",
+	}}, nil
 }
 
 func (g *peerGateway) IsProviderAllowed(ctx context.Context, _ *ocmprovider.IsProviderAllowedRequest, _ ...grpc.CallOption) (*ocmprovider.IsProviderAllowedResponse, error) {
@@ -83,30 +85,25 @@ func TestNotifications(t *testing.T) {
 	require.NoError(t, err)
 
 	const oldChange = `{"notificationType":"SHARE_CHANGE_PERMISSION","resourceType":"file","providerId":"ID","notification":{"grantee":"marie","protocol":{"name":"multi","options":{},` +
-		`"webdav":{"sharedSecret":"s3cret","permissions":["read","write"],"uri":"https://cloud.example/dav/ocm/ID"}}}}`
+		`"webdav":{"sharedSecret":"TOKEN","permissions":["read","write"],"uri":"https://cloud.example/dav/ocm/ID"}}}}`
 	for name, tc := range map[string]struct {
-		capabilities, key string
-		gone, noRights    bool
-		sent, applied     []string
+		capabilities, key     string
+		older, gone, noRights bool
+		sent, applied         []string
 	}{
-		"announces notifications": {
-			capabilities: `"notifications"`, key: keyFile,
+		"folder removed after sharing": {
+			capabilities: `"notifications"`, key: keyFile, gone: true,
 			sent: []string{
 				`{"notificationType":"SHARE_CHANGE_PERMISSION","senderDomain":"HOST","resourceType":"folder","notification":{"file":{"providerId":"ID","permissions":["read","write"]}}}`,
 				`{"notificationType":"SHARE_UNSHARED","senderDomain":"HOST","resourceType":"folder","notification":{"file":{"providerId":"ID"}}}`,
 			},
 			applied: []string{`ID of HOST: ["read","write"]`, "ID removed"},
 		},
-		"the resource is gone": {
-			capabilities: `"notifications"`, key: keyFile, gone: true,
-			sent: []string{
-				`{"notificationType":"SHARE_CHANGE_PERMISSION","senderDomain":"HOST","resourceType":"file","notification":{"file":{"providerId":"ID","permissions":["read","write"]}}}`,
-				`{"notificationType":"SHARE_UNSHARED","senderDomain":"HOST","resourceType":"file","notification":{"file":{"providerId":"ID"}}}`,
-			},
-			applied: []string{`ID of HOST: ["read","write"]`, "ID removed"},
+		"older share, resource gone": {
+			capabilities: `"notifications"`, key: keyFile, older: true, gone: true,
 		},
-		"no rights are left": {
-			capabilities: `"notifications"`, key: keyFile, noRights: true,
+		"older share, no rights are left": {
+			capabilities: `"notifications"`, key: keyFile, older: true, noRights: true,
 			sent: []string{
 				`{"notificationType":"SHARE_CHANGE_PERMISSION","senderDomain":"HOST","resourceType":"folder","notification":{"file":{"providerId":"ID","permissions":[]}}}`,
 				`{"notificationType":"SHARE_UNSHARED","senderDomain":"HOST","resourceType":"folder","notification":{"file":{"providerId":"ID"}}}`,
@@ -134,6 +131,13 @@ func TestNotifications(t *testing.T) {
 				case "/keys":
 					jwks, _ := key.JWKS()
 					_, _ = w.Write(jwks)
+				case "/ocm/shares":
+					body, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(body), `"resourceType":"folder"`) {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					_, _ = io.WriteString(w, "{}")
 				case "/ocm/notifications":
 					body, _ := io.ReadAll(r.Body)
 					sent = append(sent, strings.TrimSpace(string(body)))
@@ -149,7 +153,9 @@ func TestNotifications(t *testing.T) {
 			defer server.Close()
 			host := server.Listener.Addr().String()
 
-			g := &peerGateway{endpoint: server.URL + "/ocm/", gone: tc.gone}
+			g := &peerGateway{peer: &ocmprovider.ProviderInfo{Services: []*ocmprovider.Service{
+				{Endpoint: &ocmprovider.ServiceEndpoint{Type: &ocmprovider.ServiceType{Name: "OCM"}, Path: server.URL + "/ocm/"}},
+			}}}
 			gatewaySvc := "dns:///" + t.Name()
 			t.Cleanup(func() { pool.RemoveSelector("GatewaySelector" + gatewaySvc) })
 			pool.GetSelector("GatewaySelector", gatewaySvc, func(grpc.ClientConnInterface) gateway.GatewayAPIClient { return g })
@@ -168,11 +174,27 @@ func TestNotifications(t *testing.T) {
 
 			alice := &userpb.User{Id: &userpb.UserId{OpaqueId: "alice"}}
 			ctx := ctxpkg.ContextSetUser(t.Context(), alice)
-			stored, err := s.repo.StoreShare(ctx, &ocm.Share{
-				Owner: alice.Id, Creator: alice.Id, ResourceId: &provider.ResourceId{OpaqueId: "folder"}, Token: "s3cret",
-				Grantee:       &provider.Grantee{Id: &provider.Grantee_UserId{UserId: &userpb.UserId{OpaqueId: "marie", Idp: host}}},
-				AccessMethods: []*ocm.AccessMethod{share.NewWebDavAccessMethod(&provider.ResourcePermissions{InitiateFileDownload: true})},
-			})
+			req := &ocm.CreateOCMShareRequest{
+				ResourceId:            &provider.ResourceId{OpaqueId: "folder"},
+				RecipientMeshProvider: g.peer,
+				Grantee:               &provider.Grantee{Id: &provider.Grantee_UserId{UserId: &userpb.UserId{OpaqueId: "marie", Idp: host}}},
+				AccessMethods:         []*ocm.AccessMethod{share.NewWebDavAccessMethod(&provider.ResourcePermissions{InitiateFileDownload: true})},
+			}
+			var stored *ocm.Share
+			if tc.older {
+				stored, err = s.repo.StoreShare(ctx, &ocm.Share{
+					Owner: alice.Id, Creator: alice.Id, ResourceId: req.ResourceId, Token: "s3cret",
+					Grantee: req.Grantee, AccessMethods: req.AccessMethods,
+				})
+				require.NoError(t, err)
+			} else {
+				created, err := s.CreateOCMShare(ctx, req)
+				require.NoError(t, err)
+				require.Equal(t, rpc.Code_CODE_OK, created.GetStatus().GetCode())
+				stored = created.GetShare()
+			}
+			g.gone = tc.gone
+			s.repo, err = getShareRepository(s.conf)
 			require.NoError(t, err)
 			ref := &ocm.ShareReference{Spec: &ocm.ShareReference_Id{Id: stored.Id}}
 			rights := &provider.ResourcePermissions{InitiateFileDownload: !tc.noRights, InitiateFileUpload: !tc.noRights}
@@ -181,18 +203,25 @@ func TestNotifications(t *testing.T) {
 			}})
 			require.NoError(t, err)
 			require.Equal(t, rpc.Code_CODE_OK, updated.GetStatus().GetCode())
+			got, err := s.repo.GetShare(ctx, alice, ref)
+			require.NoError(t, err)
+			require.Equal(t, rights.InitiateFileUpload, got.GetAccessMethods()[0].GetWebdavOptions().GetPermissions().GetInitiateFileUpload())
 			removed, err := s.RemoveOCMShare(ctx, &ocm.RemoveOCMShareRequest{Ref: ref})
 			require.NoError(t, err)
 			require.Equal(t, rpc.Code_CODE_OK, removed.GetStatus().GetCode())
 
 			fill := func(lines []string) (res []string) {
 				for _, l := range lines {
-					res = append(res, strings.NewReplacer("ID", stored.Id.OpaqueId, "HOST", host).Replace(l))
+					res = append(res, strings.NewReplacer("ID", stored.Id.OpaqueId, "HOST", host, "TOKEN", stored.Token).Replace(l))
 				}
 				return res
 			}
 			require.Equal(t, fill(tc.sent), sent)
 			require.Equal(t, fill(tc.applied), g.applied)
+			if !tc.older {
+				require.Equal(t, "folder", utils.ReadPlainFromOpaque(got.GetOpaque(), "resourceType"))
+				require.Equal(t, 1, g.statCalls, "only at creation")
+			}
 		})
 	}
 }

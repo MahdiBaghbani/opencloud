@@ -163,20 +163,21 @@ func TestReceivedShareMutationsNeedTheirSender(t *testing.T) {
 	}
 	service := as(userpb.UserType_USER_TYPE_SERVICE)
 	for name, tc := range map[string]struct {
-		ctx        context.Context
-		sender, id string
-		rights     []string
-		want       rpc.Code
-		events     int // of the update
+		ctx                    context.Context
+		sender, id, notifiedAs string
+		rights                 []string
+		want                   rpc.Code
+		events                 int // of the update
 	}{
-		"its sender":             {service, "remote.example.org", "42", write, rpc.Code_CODE_OK, 1},
-		"same rights":            {service, "remote.example.org", "42", read, rpc.Code_CODE_OK, 0},
-		"another server":         {service, "other.example.org", "42", write, rpc.Code_CODE_NOT_FOUND, 0},
-		"another port":           {service, "remote.example.org:8443", "42", write, rpc.Code_CODE_NOT_FOUND, 0},
-		"another share":          {service, "remote.example.org", "43", write, rpc.Code_CODE_NOT_FOUND, 0},
-		"rights for a file only": {service, "remote.example.org", "42", []string{"read", "update"}, rpc.Code_CODE_UNIMPLEMENTED, 0},
-		"an ordinary user":       {as(userpb.UserType_USER_TYPE_PRIMARY), "remote.example.org", "42", write, rpc.Code_CODE_PERMISSION_DENIED, 0},
-		"a caller without token": {context.Background(), "remote.example.org", "42", write, rpc.Code_CODE_PERMISSION_DENIED, 0},
+		"its sender":              {service, "remote.example.org", "42", "file", write, rpc.Code_CODE_OK, 1},
+		"same rights":             {service, "remote.example.org", "42", "file", read, rpc.Code_CODE_OK, 0},
+		"different resource type": {service, "remote.example.org", "42", "folder", write, rpc.Code_CODE_NOT_FOUND, 0},
+		"another server":          {service, "other.example.org", "42", "file", write, rpc.Code_CODE_NOT_FOUND, 0},
+		"another port":            {service, "remote.example.org:8443", "42", "file", write, rpc.Code_CODE_NOT_FOUND, 0},
+		"another share":           {service, "remote.example.org", "43", "file", write, rpc.Code_CODE_NOT_FOUND, 0},
+		"rights for a file only":  {service, "remote.example.org", "42", "file", []string{"read", "update"}, rpc.Code_CODE_UNIMPLEMENTED, 0},
+		"an ordinary user":        {as(userpb.UserType_USER_TYPE_PRIMARY), "remote.example.org", "42", "file", write, rpc.Code_CODE_PERMISSION_DENIED, 0},
+		"a caller without token":  {context.Background(), "remote.example.org", "42", "file", write, rpc.Code_CODE_PERMISSION_DENIED, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), "shares.json")
@@ -190,6 +191,7 @@ func TestReceivedShareMutationsNeedTheirSender(t *testing.T) {
 			require.NoError(t, err)
 			_, err = core.CreateOCMCoreShare(context.Background(), &ocmcorepb.CreateOCMCoreShareRequest{
 				ResourceId: "42", Name: "project", ShareWith: grantee, Owner: sender, Sender: sender,
+				Opaque:       utils.AppendPlainToOpaque(nil, "resourceType", "file"), // Nextcloud offered this folder as a file.
 				ResourceType: providerpb.ResourceType_RESOURCE_TYPE_CONTAINER, ShareType: ocm.ShareType_SHARE_TYPE_USER,
 				Protocols: []*ocm.Protocol{ocmshare.NewWebDAVProtocol("https://remote.example.org/dav/ocm/42", "secret", stored)},
 			})
@@ -197,7 +199,7 @@ func TestReceivedShareMutationsNeedTheirSender(t *testing.T) {
 			stream.published = nil
 			o := &typespb.Opaque{}
 			utils.AppendPlainToOpaque(o, "sender", tc.sender)
-			utils.AppendPlainToOpaque(o, "resourceType", "file") // Nextcloud says that about folders too
+			utils.AppendPlainToOpaque(o, "resourceType", tc.notifiedAs)
 			utils.AppendJSONToOpaque(o, "permissions", tc.rights)
 
 			updated, err := core.UpdateOCMCoreShare(tc.ctx, &ocmcorepb.UpdateOCMCoreShareRequest{OcmShareId: tc.id, Opaque: o})
@@ -228,6 +230,9 @@ func TestReceivedShareMutationsNeedTheirSender(t *testing.T) {
 			received, err = repo.ListReceivedShares(context.Background(), &userpb.User{Id: grantee})
 			require.NoError(t, err)
 			require.Equal(t, tc.want == rpc.Code_CODE_OK, len(received) == 0)
+			if tc.want != rpc.Code_CODE_OK {
+				require.Empty(t, stream.published)
+			}
 		})
 	}
 }
